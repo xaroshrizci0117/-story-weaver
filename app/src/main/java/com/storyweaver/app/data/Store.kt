@@ -3,6 +3,7 @@ package com.storyweaver.app.data
 import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
+import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -13,7 +14,11 @@ import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 @Entity
 data class World(
@@ -85,6 +90,9 @@ data class UsageRecord(
     val created: Long
 )
 
+// Keep each SQLite cursor row small even when a chapter occupies several MB.
+data class TurnPreview(@Embedded val turn: Turn, val replyBytes: Int)
+
 @Dao
 interface Store {
     @Query("SELECT * FROM World ORDER BY name")
@@ -93,8 +101,33 @@ interface Store {
     @Query("SELECT * FROM Character WHERE worldId = :world ORDER BY name")
     fun characters(world: String): Flow<List<Character>>
 
-    @Query("SELECT * FROM Turn WHERE worldId = :world ORDER BY created")
-    fun turns(world: String): Flow<List<Turn>>
+    @Query("""SELECT id, worldId, parent, player, created, length(CAST(reply AS BLOB)) AS replyBytes,
+              CASE WHEN length(CAST(reply AS BLOB)) <= 262144 THEN reply ELSE '' END AS reply
+              FROM Turn WHERE worldId = :world ORDER BY created""")
+    fun observeTurnPreviews(world: String): Flow<List<TurnPreview>>
+
+    @Query("SELECT substr(CAST(reply AS BLOB), :offset + 1, 262144) FROM Turn WHERE worldId = :world AND id = :id")
+    suspend fun replyChunk(world: String, id: String, offset: Int): ByteArray?
+
+    fun turns(world: String): Flow<List<Turn>> {
+        // Turn rows are immutable. Reuse hydrated chapters across head/turn changes.
+        val chapters = mutableMapOf<String, Turn>()
+        return observeTurnPreviews(world).map { rows ->
+            rows.mapNotNull { (turn, size) ->
+                if (size <= 262144) turn else chapters.getOrPut(turn.id) {
+                    val bytes = ByteArray(size)
+                    var offset = 0
+                    while (offset < size) {
+                        val chunk = replyChunk(world, turn.id, offset)
+                        if (chunk == null || chunk.isEmpty()) return@mapNotNull null
+                        chunk.copyInto(bytes, offset)
+                        offset += chunk.size
+                    }
+                    turn.copy(reply = bytes.toString(Charsets.UTF_8))
+                }
+            }
+        }.flowOn(Dispatchers.IO)
+    }
 
     @Query("SELECT * FROM Head WHERE worldId = :world")
     fun observeHead(world: String): Flow<Head?>
@@ -102,11 +135,31 @@ interface Store {
     @Query("SELECT * FROM Head WHERE worldId = :world")
     suspend fun head(world: String): Head?
 
-    @Query("SELECT * FROM Turn WHERE id = :id AND worldId = :world")
-    suspend fun turn(world: String, id: String): Turn?
+    @Query("SELECT id, worldId, parent, player, substr(reply, -3500) AS reply, created FROM Turn WHERE id = :id AND worldId = :world")
+    suspend fun historyTurn(world: String, id: String): Turn?
 
     @Query("SELECT * FROM StateSnapshot WHERE worldId = :world AND turnId = :id")
     suspend fun snapshot(world: String, id: String): StateSnapshot?
+
+    @Query("""SELECT s.* FROM StateSnapshot s JOIN Head h
+              ON h.worldId = s.worldId AND h.turnId = s.turnId WHERE h.worldId = :world""")
+    fun observeCurrentSnapshot(world: String): Flow<StateSnapshot?>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun ensureCharacter(character: Character)
+
+    @Transaction
+    suspend fun befriend(world: String, node: String, character: Character) {
+        require(character.worldId == world)
+        check(head(world)?.turnId == node) { "当前分支已改变" }
+        if (character.id.startsWith("dyn_")) ensureCharacter(character)
+        val state = snapshot(world, node) ?: StateSnapshot(world, node, "{}", "{}", "{}", null)
+        val npcs = JSONObject(state.npcJson)
+        val key = if (npcs.optJSONObject(character.id) != null) character.id else character.name
+        val relation = npcs.optJSONObject(key) ?: JSONObject()
+        npcs.put(key, relation.put("friend", true))
+        addSnapshot(state.copy(npcJson = npcs.toString()))
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun addSnapshot(snapshot: StateSnapshot)
@@ -204,8 +257,24 @@ interface Store {
     }
 
     @Transaction
+    suspend fun forkParagraph(expectedHead: String?, originalId: String, prefix: Turn) {
+        val world = prefix.worldId
+        check(head(world)?.turnId == expectedHead) { "剧情分支已改变，请重试" }
+        val original = requireNotNull(historyTurn(world, originalId))
+        require(prefix.parent == original.parent)
+        val originalState = snapshot(world, originalId)
+        // End-of-turn state may describe later paragraphs. Inherit the state before this turn.
+        val before = original.parent?.let { snapshot(world, it) }
+            ?: originalState?.takeIf { original.parent == null && it.sourceChapter != null && original.player.isEmpty() }
+        addTurn(prefix)
+        addSnapshot(StateSnapshot(world, prefix.id, before?.playerJson ?: "{}", before?.npcJson ?: "{}",
+            before?.worldJson ?: "{}", originalState?.sourceChapter ?: before?.sourceChapter))
+        setHead(Head(world, prefix.id))
+    }
+
+    @Transaction
     suspend fun checkout(world: String, id: String?) {
-        require(id == null || turn(world, id) != null)
+        require(id == null || historyTurn(world, id) != null)
         setHead(Head(world, id))
     }
 

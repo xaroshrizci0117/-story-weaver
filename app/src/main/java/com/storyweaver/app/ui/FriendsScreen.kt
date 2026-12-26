@@ -1,7 +1,5 @@
 package com.storyweaver.app.ui
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,7 +18,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -29,14 +26,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,7 +39,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -62,7 +55,6 @@ import com.storyweaver.app.data.filterMessagesForBranch
 import com.storyweaver.app.network.UsageMetrics
 import com.storyweaver.app.network.WeaverApi
 import com.storyweaver.app.network.recordUsage
-import com.storyweaver.app.world.copyImageToAppStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -114,7 +106,7 @@ suspend fun maybeTriggerProactiveMessage(
     val relation = npcObj.optJSONObject(chosen.id) ?: npcObj.optJSONObject(chosen.name) ?: JSONObject()
     val recentStory = lineage.takeLast(4).joinToString("\n") { turn ->
         val p = if (turn.player.isNotBlank()) "玩家：${turn.player}\n" else ""
-        "${p}剧情：${turn.reply.take(260)}"
+        "${p}剧情：${turn.reply.takeLast(260)}"
     }
 
     val systemPrompt = buildString {
@@ -169,7 +161,6 @@ fun FriendsScreen(
     initialCharacterId: String? = null,
     onConsumeInitialCharacter: () -> Unit = {}
 ) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     if (world == null) {
@@ -193,11 +184,9 @@ fun FriendsScreen(
     val branchMessages = remember(allMessages, lineageIds) { filterMessagesForBranch(allMessages, lineageIds) }
     val node = head?.turnId
 
-    var npcState by remember(world.id, node) { mutableStateOf<JSONObject?>(null) }
-    LaunchedEffect(world.id, node) {
-        npcState = node?.let { store.snapshot(world.id, it) }?.let {
-            runCatching { JSONObject(it.npcJson) }.getOrNull()
-        }
+    val snapshot by remember(world.id) { store.observeCurrentSnapshot(world.id) }.collectAsState(initial = null)
+    val npcState = remember(snapshot, node) {
+        snapshot?.takeIf { it.turnId == node }?.let { runCatching { JSONObject(it.npcJson) }.getOrNull() }
     }
 
     val friends = remember(cast, npcState) {
@@ -209,37 +198,20 @@ fun FriendsScreen(
 
     var selected by remember(world.id) { mutableStateOf<Character?>(null) }
     var showProfileCard by remember { mutableStateOf<Character?>(null) }
-    var avatarTarget by remember { mutableStateOf<Character?>(null) }
-    var avatarVersion by remember { mutableIntStateOf(0) }
     var draft by remember(world.id, node) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
 
-    LaunchedEffect(initialCharacterId, cast) {
+    LaunchedEffect(initialCharacterId, friends) {
         if (!initialCharacterId.isNullOrBlank()) {
-            cast.firstOrNull { it.id == initialCharacterId }?.let {
+            friends.firstOrNull { it.id == initialCharacterId }?.let {
                 selected = it
                 onConsumeInitialCharacter()
             }
         }
     }
 
-    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val target = avatarTarget
-        if (uri != null && target != null) {
-            scope.launch {
-                try {
-                    val saved = copyImageToAppStorage(context, uri, "avatars", "${world.id}_${target.id}")
-                    config.saveCustomAvatarPath(world.id, target.id, saved)
-                    avatarVersion++
-                } catch (e: Exception) {
-                    error = e.message ?: "头像更新失败"
-                }
-            }
-        }
-    }
-
-    val activeChar = selected
+    val activeChar = selected?.takeIf { selectedFriend -> friends.any { it.id == selectedFriend.id } }
     if (activeChar == null) {
         Column(
             modifier = Modifier
@@ -276,7 +248,7 @@ fun FriendsScreen(
                         val charMsgs = branchMessages.filter { it.characterId == c.id }
                         val unread = charMsgs.count { it.role == "assistant" && !it.isRead }
                         val lastMsg = charMsgs.lastOrNull()
-                        val customAvatar = remember(avatarVersion, c.id) { config.customAvatarPath(world.id, c.id) }
+                        val customAvatar = resolvedAvatar(config, c)
 
                         Card(
                             onClick = { selected = c },
@@ -330,7 +302,7 @@ fun FriendsScreen(
             branchMessages.filter { it.characterId == activeChar.id }
         }
         val listState = rememberLazyListState()
-        val customAvatar = remember(avatarVersion, activeChar.id) { config.customAvatarPath(world.id, activeChar.id) }
+        val customAvatar = resolvedAvatar(config, activeChar)
 
         LaunchedEffect(activeChar.id, chatMessages.size) {
             store.markFriendRead(world.id, activeChar.id)
@@ -465,7 +437,7 @@ fun FriendsScreen(
                                     val relation = npcState?.optJSONObject(activeChar.id)
                                         ?: npcState?.optJSONObject(activeChar.name)
                                     val recent = path.takeLast(6).joinToString("\n") { turn ->
-                                        "玩家：${turn.player}\n剧情：${turn.reply.take(400)}"
+                                        "玩家：${turn.player}\n剧情：${turn.reply.takeLast(400)}"
                                     }
                                     val systemPrompt = buildString {
                                         appendLine("你是${activeChar.name}。以角色身份与玩家私聊，不替玩家行动。")
@@ -537,70 +509,9 @@ fun FriendsScreen(
         }
     }
 
-    // 角色卡弹窗
-    showProfileCard?.let { c ->
-        val obj = npcState?.optJSONObject(c.id) ?: npcState?.optJSONObject(c.name)
-        val customAvatar = remember(avatarVersion, c.id) { config.customAvatarPath(world.id, c.id) }
-        var muted by remember(c.id) { mutableStateOf(config.isCharacterMuted(world.id, c.id)) }
-
-        AlertDialog(
-            onDismissRequest = { showProfileCard = null },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CharacterAvatar(c, overridePath = customAvatar, size = 44.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Text(c.name)
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (obj != null) {
-                        val keys = obj.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            if (k == "friend") continue
-                            Text(
-                                "$k：${obj.opt(k)}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    } else {
-                        Text("暂无动态状态记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (c.persona.isNotBlank()) {
-                        Text(
-                            "设定摘要：${c.persona.take(180)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("屏蔽该角色主动消息", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        Switch(checked = muted, onCheckedChange = {
-                            muted = it
-                            config.setCharacterMuted(world.id, c.id, it)
-                        })
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = {
-                            avatarTarget = c
-                            avatarPicker.launch(arrayOf("image/*"))
-                        }) { Text("更换头像") }
-                        if (customAvatar.isNotBlank()) {
-                            TextButton(onClick = {
-                                config.saveCustomAvatarPath(world.id, c.id, "")
-                                avatarVersion++
-                            }) { Text("恢复默认") }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showProfileCard = null }) { Text("关闭") }
-            }
-        )
+    showProfileCard?.let { character ->
+        CharacterProfile(character, node, snapshot, store, config,
+            onDismiss = { showProfileCard = null },
+            onChat = { selected = character; showProfileCard = null })
     }
 }

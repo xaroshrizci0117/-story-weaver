@@ -4,6 +4,8 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
@@ -321,6 +323,42 @@ class AppConfig(context: Context) {
 
     fun saveCustomAvatarPath(worldId: String, characterId: String, path: String) {
         prefs.edit().putString("avatar_${worldId}_$characterId", path).apply()
+    }
+
+    private val avatarChanges = MutableStateFlow(0L)
+    val avatarRevision = avatarChanges.asStateFlow()
+
+    fun globalAvatarPath(key: String): String =
+        prefs.getString("global_avatar_$key", "").orEmpty()
+
+    fun saveGlobalAvatarPath(key: String, path: String) {
+        prefs.edit().putString("global_avatar_$key", path).apply()
+        avatarChanges.value++
+    }
+
+    fun saveGlobalAvatarPath(character: Character, path: String) {
+        // One preference edit also replaces the legacy override in the world being edited.
+        prefs.edit()
+            .remove("avatar_${character.worldId}_${character.id}")
+            .putString("global_avatar_${character.id}", path)
+            .putString("global_avatar_${character.name}", path)
+            .apply()
+        avatarChanges.value++
+    }
+
+    fun resolveAvatarPath(worldId: String, characterId: String, characterName: String): String =
+        customAvatarPath(worldId, characterId).ifBlank {
+            globalAvatarPath(characterId).ifBlank { globalAvatarPath(characterName) }
+        }
+
+    fun readingPosition(worldId: String): Pair<String, Int>? {
+        val value = prefs.getString("paragraph_$worldId", null) ?: return null
+        val index = value.substringAfterLast('/').toIntOrNull() ?: return null
+        return value.substringBeforeLast('/') to index
+    }
+
+    fun saveReadingPosition(worldId: String, turnId: String, index: Int) {
+        prefs.edit().putString("paragraph_$worldId", "$turnId/$index").apply()
     }
 
     // Proactive NPC Messaging
