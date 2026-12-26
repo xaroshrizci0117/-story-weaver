@@ -152,3 +152,10 @@ suspend fun copyImageToAppStorage(
     }
     out.absolutePath
 }
+
+fun loadBackgroundIndex(context: Context, worldId: String): BackgroundIndex {
+    val worlds = File(context.filesDir, "worlds").canonicalFile
+    val root = File(worlds, worldId).canonicalFile
+    if (root.parentFile != worlds) return BackgroundIndex()
+    return buildBackgroundIndex(root)
+}

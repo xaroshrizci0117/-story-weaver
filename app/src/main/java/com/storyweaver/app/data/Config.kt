@@ -55,7 +55,8 @@ data class AppearanceSettings(
     val themeId: Int = 0, // 0 苹果极简 | 1 日系轻小说 | 2 沉浸电影
     val globalBgPath: String = "",
     val bgAlpha: Float = 0.18f,
-    val bgBlur: Float = 12f
+    val bgBlur: Float = 12f,
+    val autoStoryBackground: Boolean = true
 )
 
 data class ProactiveSettings(
@@ -299,7 +300,8 @@ class AppConfig(context: Context) {
         themeId = prefs.getInt("theme_id", 0).coerceIn(0, 2),
         globalBgPath = prefs.getString("global_bg_path", "").orEmpty(),
         bgAlpha = prefs.getFloat("bg_alpha", 0.18f).coerceIn(0f, 0.85f),
-        bgBlur = prefs.getFloat("bg_blur", 12f).coerceIn(0f, 24f)
+        bgBlur = prefs.getFloat("bg_blur", 12f).coerceIn(0f, 24f),
+        autoStoryBackground = prefs.getBoolean("auto_story_background", true)
     )
 
     fun saveAppearance(s: AppearanceSettings) {
@@ -308,6 +310,7 @@ class AppConfig(context: Context) {
             .putString("global_bg_path", s.globalBgPath)
             .putFloat("bg_alpha", s.bgAlpha)
             .putFloat("bg_blur", s.bgBlur)
+            .putBoolean("auto_story_background", s.autoStoryBackground)
             .apply()
     }
 

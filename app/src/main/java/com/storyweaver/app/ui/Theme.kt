@@ -2,6 +2,13 @@ package com.storyweaver.app.ui
 
 import android.graphics.BitmapFactory
 import android.os.Build
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -233,26 +240,32 @@ fun BackgroundLayer(
     appearance: AppearanceSettings,
     modifier: Modifier = Modifier
 ) {
-    val bitmap = remember(bgPath) {
-        runCatching {
-            if (bgPath.isBlank() || !File(bgPath).isFile) null
-            else {
-                val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
-                BitmapFactory.decodeFile(bgPath, opts)?.asImageBitmap()
-            }
-        }.getOrNull()
+    // Keep displaying the previous decoded frame while the replacement loads.
+    val bitmap by produceState<ImageBitmap?>(null, bgPath) {
+        if (bgPath.isBlank()) { value = null; return@produceState }
+        val decoded = withContext(Dispatchers.IO) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(bgPath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) sample *= 2
+            BitmapFactory.decodeFile(bgPath, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+        }
+        if (decoded != null) value = decoded
     }
-    if (bitmap != null) {
+    Crossfade(targetState = bitmap, modifier = modifier.fillMaxSize(),
+        animationSpec = tween(280), label = "剧情背景") { frame ->
+        if (frame == null) return@Crossfade
         val blurMod = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && appearance.bgBlur > 0f) {
             Modifier.blur(appearance.bgBlur.dp)
         } else {
             Modifier
         }
         Image(
-            bitmap = bitmap,
+            bitmap = frame,
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            modifier = modifier.fillMaxSize().alpha(appearance.bgAlpha).then(blurMod)
+            modifier = Modifier.fillMaxSize().alpha(appearance.bgAlpha).then(blurMod)
         )
     }
 }

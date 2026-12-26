@@ -7,6 +7,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +50,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,15 +77,20 @@ import com.storyweaver.app.network.UsageMetrics
 import com.storyweaver.app.network.WeaverApi
 import com.storyweaver.app.network.recordUsage
 import com.storyweaver.app.network.stripJsonFence
+import com.storyweaver.app.world.continuationMessage
+import com.storyweaver.app.world.cutReplyAt
 import com.storyweaver.app.world.matchSpeaker
 import com.storyweaver.app.world.readChapterParagraphs
 import com.storyweaver.app.world.replyParagraphs
+import com.storyweaver.app.world.BackgroundIndex
+import com.storyweaver.app.world.loadBackgroundIndex
 import com.storyweaver.app.world.SourceChapter
 import com.storyweaver.app.world.loadChapterIndex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -87,7 +98,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-private data class ParagraphSelection(val turn: Turn, val paragraphs: List<String>, val index: Int)
+private data class ParagraphSelection(val turn: Turn, val index: Int, val text: String)
 
 @Composable
 fun StoryScreen(
@@ -149,7 +160,7 @@ fun StoryScreen(
 
     fun triggerTurnGeneration(
         parentId: String?, playerAction: String, clearInputOnSuccess: Boolean,
-        fork: ParagraphSelection? = null
+        committedParent: Turn? = null
     ) {
         val ep = storyEndpoint
         if (ep == null) {
@@ -160,26 +171,18 @@ fun StoryScreen(
         busy = true
         preview = ""
         status = ""
-        val expectedHead = head?.turnId
         generation = scope.launch {
             try {
-                val contextId = if (fork == null) parentId else {
-                    val prefix = withContext(Dispatchers.Default) {
-                        fork.turn.copy(
-                            id = UUID.randomUUID().toString(),
-                            reply = fork.paragraphs.take(fork.index + 1).joinToString("\n"),
-                            created = System.currentTimeMillis()
-                        )
-                    }
-                    store.forkParagraph(expectedHead, fork.turn.id, prefix)
-                    searchOpen = false
-                    onlyMarked = false
-                    prefix.id
+                check(store.head(world.id)?.turnId == parentId) { "剧情分支已改变，请重新发送" }
+                val previous = parentId?.let { store.snapshot(world.id, it) }
+                val parent = parentId?.let { id ->
+                    committedParent?.takeIf { it.id == id } ?: turns.firstOrNull { it.id == id }
+                        ?: requireNotNull(store.turns(world.id).first().firstOrNull { it.id == id })
                 }
-                val previous = contextId?.let { store.snapshot(world.id, it) }
                 val history = mutableListOf<Turn>()
-                var cursor = contextId
-                while (cursor != null && history.size < 20) {
+                var cursor = parentId
+                val historyLimit = if (previous?.sourceChapter != null) 4 else 20
+                while (cursor != null && history.size < historyLimit) {
                     val t = store.historyTurn(world.id, cursor) ?: break
                     history.add(t)
                     cursor = t.parent
@@ -203,16 +206,13 @@ fun StoryScreen(
                         appendLine("【当前所在原著章节】《${source.substringAfter('/')}》")
                         appendLine("卷章：$source。严格承接最后一段之后的时间、地点和在场人物。严禁跳回其他章节或之前的日期。")
                     }
-                    fork?.let {
-                        appendLine("玩家在第 ${it.index + 1} 段末尾插话。仅从该段之后回应玩家，保留之前的事实，不复述原文，不预设后文。")
-                    }
                     appendLine(styleHint)
                     appendLine(lengthHint)
-                    if (world.setting.isNotBlank()) {
+                    if (previous?.sourceChapter == null && world.setting.isNotBlank()) {
                         appendLine("世界设定：\n${world.setting.take(2000)}")
                     }
                     if (personas.isNotBlank()) {
-                        appendLine("角色设定：\n$personas")
+                        appendLine("角色设定：\n${personas.take(3500)}")
                     }
                 }
 
@@ -223,7 +223,10 @@ fun StoryScreen(
                     }
                     msgs.put(JSONObject().put("role", "assistant").put("content", t.reply))
                 }
-                msgs.put(JSONObject().put("role", "user").put("content", playerAction.ifBlank { "继续剧情" }))
+                val finalAction = withContext(Dispatchers.Default) {
+                    continuationMessage(previous?.sourceChapter, parent?.reply.orEmpty(), playerAction)
+                }
+                msgs.put(JSONObject().put("role", "user").put("content", finalAction))
 
                 if (previous != null) {
                     val sys = msgs.getJSONObject(0)
@@ -279,7 +282,7 @@ fun StoryScreen(
                 val turn = Turn(
                     id = UUID.randomUUID().toString(),
                     worldId = world.id,
-                    parent = contextId,
+                    parent = parentId,
                     player = playerAction,
                     reply = streamRes.content,
                     created = System.currentTimeMillis()
@@ -330,6 +333,38 @@ fun StoryScreen(
         }
     }
 
+    fun cutAtRow(row: ParagraphSelection, action: String? = null) {
+        if (busy) return
+        val expectedHead = head?.turnId
+        busy = true
+        status = ""
+        scope.launch {
+            try {
+                val cutTurn = withContext(Dispatchers.Default) {
+                    row.turn.copy(
+                        id = UUID.randomUUID().toString(), created = System.currentTimeMillis(),
+                        reply = cutReplyAt(row.turn.reply, row.index, row.text)
+                    )
+                }
+                // Inserts a sibling, its inherited snapshot and the new Head in one Room transaction.
+                store.forkParagraph(expectedHead, row.turn.id, cutTurn)
+                val position = cutTurn.id to row.index
+                config.saveReadingPosition(world.id, cutTurn.id, row.index)
+                readingPosition = position
+                scrollTarget = position
+                searchOpen = false
+                onlyMarked = false
+                if (action == null) busy = false
+                else triggerTurnGeneration(cutTurn.id, action, clearInputOnSuccess = false, committedParent = cutTurn)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                status = e.message ?: "截取段落失败"
+                busy = false
+            }
+        }
+    }
+
     fun openChapter(chapter: SourceChapter) {
         if (busy) return
         val expectedHead = head?.turnId
@@ -373,18 +408,59 @@ fun StoryScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        // Optional custom background layer
-        if (worldBg.isNotBlank()) {
-            BackgroundLayer(worldBg, appearance)
+    val visible = remember(turns, path, onlyMarked, searchOpen, query, marked) {
+        if (onlyMarked || (searchOpen && query.isNotBlank())) {
+            turns.filter { t ->
+                (!onlyMarked || t.id in marked) &&
+                    (!searchOpen || query.isBlank() || t.player.contains(query, true) || t.reply.contains(query, true))
+            }
+        } else {
+            path
         }
+    }
+
+    val groups = remember(visible) { visible.map { it to replyParagraphs(it.reply).ifEmpty { listOf("") } } }
+    val totalRows = remember(groups) { groups.sumOf { it.second.size } }
+    val listState = rememberLazyListState()
+    var scrubbing by remember { mutableStateOf(false) }
+    val backgrounds by produceState(BackgroundIndex(), world.id) {
+        value = withContext(Dispatchers.IO) { loadBackgroundIndex(context, world.id) }
+    }
+    val boundScene = backgrounds.chapters[sourceChapter]
+    var lastScene by remember(world.id) { mutableStateOf<Pair<String, String>?>(null) }
+    val inheritedScene = lastScene?.takeIf { hit -> path.any { it.id == hit.first } }?.second
+    val bgPath = backgrounds.resolve(sourceChapter, inheritedScene, worldBg, appearance.autoStoryBackground)
+
+    LaunchedEffect(world.id, head?.turnId, groups, backgrounds, boundScene, appearance.autoStoryBackground) {
+        val node = head?.turnId ?: return@LaunchedEffect
+        if (!appearance.autoStoryBackground || boundScene != null || backgrounds.images.isEmpty()) return@LaunchedEffect
+        // Resolve stable item keys, so an old layout pass cannot supply another branch's text.
+        val paragraphsByTurn = groups.associate { it.first.id to it.second }
+        snapshotFlow {
+            val items = listState.layoutInfo.visibleItemsInfo
+            val lines = items.takeLast(3).mapNotNull { info ->
+                val key = info.key as? String ?: return@mapNotNull null
+                val index = key.substringAfterLast(':').toIntOrNull() ?: return@mapNotNull null
+                paragraphsByTurn[key.substringBeforeLast(':')]?.getOrNull(index)
+            }
+            lines to if (items.lastOrNull()?.key == "stream-preview") preview else ""
+        }.collectLatest { (lines, stream) ->
+            val hit = withContext(Dispatchers.Default) {
+                backgrounds.match((lines + replyParagraphs(stream)).takeLast(3))
+            }
+            if (hit != null) lastScene = node to hit
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        key(world.id) { BackgroundLayer(bgPath, appearance) }
 
         Column(modifier = Modifier.fillMaxSize()) {
             // Top bar (clean Suzu Lives style)
             Surface(
                 color = palette.navSurface,
                 shadowElevation = 1.dp,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().statusBarsPadding()
             ) {
                 Column {
                     Row(
@@ -522,24 +598,10 @@ fun StoryScreen(
             }
 
             // Story Messages List
-            val visible = remember(turns, path, onlyMarked, searchOpen, query, marked) {
-                if (onlyMarked || (searchOpen && query.isNotBlank())) {
-                    turns.filter { t ->
-                        (!onlyMarked || t.id in marked) &&
-                            (!searchOpen || query.isBlank() || t.player.contains(query, true) || t.reply.contains(query, true))
-                    }
-                } else {
-                    path
-                }
-            }
-
-            val groups = remember(visible) { visible.map { it to replyParagraphs(it.reply).ifEmpty { listOf("") } } }
-            val totalRows = remember(groups) { groups.sumOf { it.second.size } }
-            val listState = rememberLazyListState()
             var lastDisplayedHead by remember(world.id) { mutableStateOf<String?>(null) }
-            LaunchedEffect(world.id, head?.turnId, groups, scrollTarget, preview, onlyMarked, searchOpen) {
+            LaunchedEffect(world.id, head?.turnId, groups, scrollTarget, preview, onlyMarked, searchOpen, scrubbing) {
                 val current = head?.turnId
-                if (onlyMarked || searchOpen || current == null || groups.lastOrNull()?.first?.id != current) return@LaunchedEffect
+                if (scrubbing || onlyMarked || searchOpen || current == null || groups.lastOrNull()?.first?.id != current) return@LaunchedEffect
                 val target = scrollTarget
                 // Room emits the head and the turn list independently.
                 if (target != null && groups.none { it.first.id == target.first }) return@LaunchedEffect
@@ -547,7 +609,7 @@ fun StoryScreen(
                 val mark = target ?: readingPosition?.takeIf { lastDisplayedHead == null || it.first == current }
                 val group = groups.indexOfFirst { it.first.id == mark?.first }
                 when {
-                    preview.isNotEmpty() -> listState.scrollToItem(totalRows)
+                    target == null && preview.isNotEmpty() -> listState.scrollToItem(totalRows)
                     group >= 0 && mark != null -> {
                         val start = groups.take(group).sumOf { it.second.size }
                         listState.scrollToItem(start + mark.second.coerceIn(groups[group].second.indices))
@@ -559,156 +621,158 @@ fun StoryScreen(
                 if (target != null) scrollTarget = null
             }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp),
-                contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                if (visible.isEmpty() && preview.isEmpty()) {
-                    item {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(20.dp),
-                            colors = CardDefaults.cardColors(containerColor = palette.bubbleBg)
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(20.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp),
+                    contentPadding = PaddingValues(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    if (visible.isEmpty() && preview.isEmpty()) {
+                        item {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(20.dp),
+                                colors = CardDefaults.cardColors(containerColor = palette.bubbleBg)
                             ) {
-                                Text("故事即将开始", style = MaterialTheme.typography.titleMedium)
+                                Column(
+                                    modifier = Modifier.padding(20.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("故事即将开始", style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        "你可以直接输入行动开场、点击下方「继续」，或打开右上角「原著章节」穿梭到指定章节。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    groups.forEach { (t, paragraphs) ->
+                        items(paragraphs.size, key = { index -> "${t.id}:$index" }) { index ->
+                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                // Player message bubble
+                                if (index == 0 && t.player.isNotBlank()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(18.dp),
+                                            color = palette.userBubbleBg,
+                                            modifier = Modifier.widthIn(max = 290.dp)
+                                        ) {
+                                            Text(
+                                                text = t.player,
+                                                color = palette.userBubbleText,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                StoryParagraph(
+                                    text = paragraphs[index], cast = cast, worldId = world.id,
+                                    config = config, reading = reading, palette = palette,
+                                    marked = readingPosition == (t.id to index),
+                                    onProfile = { if (!busy) profile = it },
+                                    onSelect = { if (!busy) selection = ParagraphSelection(t, index, paragraphs[index]) }
+                                )
+                                // Subtle per-turn action bar (Bookmark / One-tap Regenerate / Edit / Locate)
+                                if (index == paragraphs.lastIndex) Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(
+                                        modifier = Modifier.size(32.dp),
+                                        onClick = {
+                                            val next = if (t.id in marked) marked - t.id else marked + t.id
+                                            runCatching {
+                                                config.saveBookmarks(world.id, next)
+                                                marked = next
+                                            }.onFailure { status = "书签保存失败" }
+                                        }
+                                    ) {
+                                        Icon(
+                                            if (t.id in marked) WeaverIcons.BookmarkFilled else WeaverIcons.BookmarkOutline,
+                                            contentDescription = "收藏",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        enabled = !busy && storyEndpoint != null,
+                                        modifier = Modifier.size(32.dp),
+                                        onClick = {
+                                            regenerate(t, t.player)
+                                        }
+                                    ) {
+                                        Icon(
+                                            WeaverIcons.Refresh,
+                                            contentDescription = "一键重新生成",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        enabled = !busy && storyEndpoint != null,
+                                        modifier = Modifier.size(32.dp),
+                                        onClick = {
+                                            editTarget = t
+                                            editText = t.player
+                                        }
+                                    ) {
+                                        Icon(
+                                            WeaverIcons.Edit,
+                                            contentDescription = "编辑",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    if (path.none { it.id == t.id }) {
+                                        TextButton(enabled = !busy, onClick = {
+                                            scope.launch {
+                                                store.checkout(world.id, t.id)
+                                                onlyMarked = false
+                                                searchOpen = false
+                                            }
+                                        }) { Text("定位到此分支") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Live streaming preview
+                    if (preview.isNotEmpty()) {
+                        item(key = "stream-preview") {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = palette.bubbleBg,
+                                shadowElevation = 1.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
                                 Text(
-                                    "你可以直接输入行动开场、点击下方「继续」，或打开右上角「原著章节」穿梭到指定章节。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    text = formatMixedDialogue(
+                                        preview,
+                                        palette.dialogueColor,
+                                        palette.actionColor,
+                                        reading.showInnerThought
+                                    ),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    modifier = Modifier.padding(14.dp)
                                 )
                             }
                         }
                     }
                 }
-
-                groups.forEach { (t, paragraphs) ->
-                    items(paragraphs.size, key = { index -> "${t.id}:$index" }) { index ->
-                        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            // Player message bubble
-                            if (index == 0 && t.player.isNotBlank()) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(18.dp),
-                                        color = palette.userBubbleBg,
-                                        modifier = Modifier.widthIn(max = 290.dp)
-                                    ) {
-                                        Text(
-                                            text = t.player,
-                                            color = palette.userBubbleText,
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                                        )
-                                    }
-                                }
-                            }
-
-                            StoryParagraph(
-                                text = paragraphs[index], cast = cast, worldId = world.id,
-                                config = config, reading = reading, palette = palette,
-                                marked = readingPosition == (t.id to index),
-                                onProfile = { if (!busy) profile = it },
-                                onSelect = { if (!busy) selection = ParagraphSelection(t, paragraphs, index) }
-                            )
-                            // Subtle per-turn action bar (Bookmark / One-tap Regenerate / Edit / Locate)
-                            if (index == paragraphs.lastIndex) Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                IconButton(
-                                    modifier = Modifier.size(32.dp),
-                                    onClick = {
-                                        val next = if (t.id in marked) marked - t.id else marked + t.id
-                                        runCatching {
-                                            config.saveBookmarks(world.id, next)
-                                            marked = next
-                                        }.onFailure { status = "书签保存失败" }
-                                    }
-                                ) {
-                                    Icon(
-                                        if (t.id in marked) WeaverIcons.BookmarkFilled else WeaverIcons.BookmarkOutline,
-                                        contentDescription = "收藏",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                IconButton(
-                                    enabled = !busy && storyEndpoint != null,
-                                    modifier = Modifier.size(32.dp),
-                                    onClick = {
-                                        regenerate(t, t.player)
-                                    }
-                                ) {
-                                    Icon(
-                                        WeaverIcons.Refresh,
-                                        contentDescription = "一键重新生成",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                IconButton(
-                                    enabled = !busy && storyEndpoint != null,
-                                    modifier = Modifier.size(32.dp),
-                                    onClick = {
-                                        editTarget = t
-                                        editText = t.player
-                                    }
-                                ) {
-                                    Icon(
-                                        WeaverIcons.Edit,
-                                        contentDescription = "编辑",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                if (path.none { it.id == t.id }) {
-                                    TextButton(enabled = !busy, onClick = {
-                                        scope.launch {
-                                            store.checkout(world.id, t.id)
-                                            onlyMarked = false
-                                            searchOpen = false
-                                        }
-                                    }) { Text("定位到此分支") }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Live streaming preview
-                if (preview.isNotEmpty()) {
-                    item(key = "stream-preview") {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = palette.bubbleBg,
-                            shadowElevation = 1.dp,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = formatMixedDialogue(
-                                    preview,
-                                    palette.dialogueColor,
-                                    palette.actionColor,
-                                    reading.showInnerThought
-                                ),
-                                style = MaterialTheme.typography.bodyLarge,
-                                modifier = Modifier.padding(14.dp)
-                            )
-                        }
-                    }
-                }
+                ParagraphScrubber(listState, totalRows, Modifier.align(Alignment.CenterEnd)) { scrubbing = it }
             }
 
             if (status.isNotBlank()) {
@@ -724,7 +788,7 @@ fun StoryScreen(
             Surface(
                 color = palette.navSurface,
                 shadowElevation = 4.dp,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
             ) {
                 Row(
                     modifier = Modifier
@@ -742,7 +806,7 @@ fun StoryScreen(
                         modifier = Modifier.weight(1f)
                     )
                     Button(
-                        enabled = generation != null || (!busy && storyEndpoint != null),
+                        enabled = generation != null || (!busy && scrollTarget == null && storyEndpoint != null),
                         shape = CircleShape,
                         contentPadding = PaddingValues(0.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
@@ -854,22 +918,14 @@ fun StoryScreen(
             title = { Text("第 ${selected.index + 1} 段") },
             text = {
                 Column {
-                    Text(selected.paragraphs[selected.index], maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text(selected.text, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     TextButton(onClick = { selection = null; interruptAt = selected }) {
                         Text("在此处插话（开启新分支）")
                     }
                     TextButton(onClick = {
                         selection = null
-                        val position = selected.turn.id to selected.index
-                        config.saveReadingPosition(world.id, position.first, position.second)
-                        readingPosition = position
-                        scrollTarget = position
-                        searchOpen = false
-                        onlyMarked = false
-                        if (path.none { it.id == selected.turn.id }) {
-                            scope.launch { store.checkout(world.id, selected.turn.id) }
-                        }
-                    }) { Text("跳过直接到该段（标记阅读位置）") }
+                        cutAtRow(selected)
+                    }) { Text("从此段接续（切掉后续原文，开启新分支）") }
                 }
             },
             confirmButton = { TextButton(onClick = { selection = null }) { Text("关闭") } }
@@ -891,7 +947,7 @@ fun StoryScreen(
             confirmButton = {
                 TextButton(enabled = !busy && storyEndpoint != null && action.isNotBlank(), onClick = {
                     interruptAt = null
-                    triggerTurnGeneration(null, action.trim(), clearInputOnSuccess = false, fork = selected)
+                    cutAtRow(selected, action.trim())
                 }) { Text("开启新分支") }
             },
             dismissButton = { TextButton(onClick = { interruptAt = null }) { Text("取消") } }

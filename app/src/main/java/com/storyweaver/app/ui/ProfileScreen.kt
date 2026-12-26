@@ -460,6 +460,14 @@ fun ProfileScreen(
                             }) { Text("清除") }
                         }
                     }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("随剧情自动切换世界包背景", modifier = Modifier.weight(1f))
+                        Switch(checked = appearance.autoStoryBackground, onCheckedChange = { enabled ->
+                            val next = appearance.copy(autoStoryBackground = enabled)
+                            config.saveAppearance(next)
+                            onAppearanceChanged(next)
+                        })
+                    }
                     Text("背景透明度 ${(appearance.bgAlpha * 100).toInt()}%")
                     Slider(
                         value = appearance.bgAlpha,

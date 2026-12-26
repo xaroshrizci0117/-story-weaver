@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -43,6 +44,9 @@ import com.storyweaver.app.data.Store
 import com.storyweaver.app.data.World
 import com.storyweaver.app.world.copyImageToAppStorage
 import com.storyweaver.app.world.importSuzuPackage
+import com.storyweaver.app.world.loadBackgroundIndex
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -175,6 +179,9 @@ fun WorldsScreen(
             ) {
                 items(worlds, key = { it.id }) { w ->
                     val isSelected = activeWorld?.id == w.id
+                    val backgroundCount by produceState<Int?>(null, w.id) {
+                        value = withContext(Dispatchers.IO) { loadBackgroundIndex(context, w.id).images.size }
+                    }
                     Card(
                         onClick = { onSelectWorld(w, true) },
                         modifier = Modifier.fillMaxWidth(),
@@ -209,6 +216,7 @@ fun WorldsScreen(
                                     }
                                 }
                             }
+                            backgroundCount?.let { Text("已识别 ${it} 张场景背景", style = MaterialTheme.typography.bodySmall) }
                             if (w.setting.isNotBlank()) {
                                 Text(
                                     w.setting.replace("\n", " ").take(68),

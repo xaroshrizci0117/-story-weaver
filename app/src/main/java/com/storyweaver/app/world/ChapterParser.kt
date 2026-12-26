@@ -28,7 +28,34 @@ fun readChapterParagraphs(file: File): List<String> {
 }
 
 fun replyParagraphs(text: String): List<String> =
-    text.lineSequence().filter { it.isNotBlank() }.toList()
+    text.lines().map { it.trim() }.filter { it.isNotBlank() }
+
+fun cutReplyAt(reply: String, paragraphIndex: Int, clickedText: String): String {
+    val paragraphs = replyParagraphs(reply)
+    require(paragraphIndex in paragraphs.indices) { "段落位置已改变，请重新选择" }
+    val prefix = paragraphs.subList(0, paragraphIndex + 1)
+    require(prefix.last() == clickedText) { "所选段落与原文不一致，请重新选择" }
+    return prefix.joinToString("\n")
+}
+
+fun continuationMessage(sourceChapter: String?, parentReply: String, action: String): String {
+    val recent = replyParagraphs(parentReply).takeLast(3)
+    if (recent.isEmpty()) return action.ifBlank { "继续剧情" }
+    // The clicked paragraph is always complete, even when it alone exceeds the history budget.
+    var start = recent.lastIndex
+    var length = recent.last().length
+    while (start > 0 && length + 1 + recent[start - 1].length <= 3500) {
+        start--
+        length += 1 + recent[start].length
+    }
+    return buildString {
+        appendLine("【当前所在章节】《${sourceChapter?.substringAfter('/') ?: "自由剧情"}》")
+        appendLine("【刚刚发生的原文（请严格紧接此处继续）】")
+        appendLine(recent.subList(start, recent.size).joinToString("\n"))
+        appendLine("【玩家此时插话/行动】${action.ifBlank { "继续剧情" }}")
+        append("必须紧接【刚刚发生的原文】最后一句现场继续演绎角色反应与后续剧情；绝不要重复已写过的段落，绝不要跳回其他章节、开篇或之前的日期。世界设定仅作人物与背景参考，当前场景一律以上述原文为准。")
+    }
+}
 
 private val reservedLabels = setOf(
     "旁白", "系统", "提示", "说明", "备注", "注", "时间", "地点", "场景", "环境",
