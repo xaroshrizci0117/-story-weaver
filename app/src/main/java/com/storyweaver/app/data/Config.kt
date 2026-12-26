@@ -1,0 +1,347 @@
+package com.storyweaver.app.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.KeyStore
+import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+enum class TaskType(val key: String, val label: String, val description: String) {
+    DEFAULT("default", "全局默认", "未单独指定任务时的兜底模型"),
+    STORY("story", "主线剧情", "剧情推演、多人互动与世界模拟"),
+    FRIEND("friend", "好友私聊", "独立私聊及 NPC 主动消息"),
+    SUMMARY("summary", "记忆摘要", "长期记忆压缩与历史整理"),
+    STATE("state", "状态分析", "人物关系、物品、实力与世界状态提取")
+}
+
+data class ModelProvider(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val apiKey: String,
+    val models: List<String> = emptyList(),
+    val enabled: Boolean = true
+)
+
+data class TaskRoute(
+    val providerId: String = "",
+    val model: String = ""
+)
+
+data class ResolvedEndpoint(
+    val provider: ModelProvider,
+    val model: String
+)
+
+data class ReadingSettings(
+    val fontSize: Int = 17,
+    val lineHeight: Int = 28,
+    val letterSpacing: Float = 0.5f,
+    val showInnerThought: Boolean = true,
+    val narrativeStyle: String = "auto", // auto | light | formal
+    val responseLength: String = "medium" // short | medium | long
+)
+
+data class AppearanceSettings(
+    val themeId: Int = 0, // 0 苹果极简 | 1 日系轻小说 | 2 沉浸电影
+    val globalBgPath: String = "",
+    val bgAlpha: Float = 0.18f,
+    val bgBlur: Float = 12f
+)
+
+data class ProactiveSettings(
+    val enabled: Boolean = true,
+    val minTurnsCooldown: Int = 2,
+    val triggerChancePercent: Int = 35
+)
+
+class AppConfig(context: Context) {
+    private val prefs = context.getSharedPreferences("model_config", Context.MODE_PRIVATE)
+    private val keyAlias = "weaver_api_v1"
+
+    private fun secretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        return (ks.getKey(keyAlias, null) as? SecretKey)
+            ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+                init(
+                    KeyGenParameterSpec.Builder(
+                        keyAlias,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .build()
+                )
+            }.generateKey()
+    }
+
+    private fun encrypt(plain: String): String {
+        if (plain.isEmpty()) return ""
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        val body = Base64.encodeToString(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        return "$iv:$body"
+    }
+
+    private fun decrypt(encoded: String): String {
+        if (encoded.isEmpty()) return ""
+        val parts = encoded.split(":")
+        if (parts.size != 2) return ""
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            secretKey(),
+            GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP))
+        )
+        return String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
+    }
+
+    /**
+     * Loads all saved providers. If migrating from the legacy single-provider config,
+     * transparently converts it into the first provider entry without losing the Key.
+     */
+    fun loadProviders(): List<ModelProvider> {
+        val raw = prefs.getString("providers_v2", null)
+        if (!raw.isNullOrBlank()) {
+            return runCatching {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).map { i ->
+                    val o = arr.getJSONObject(i)
+                    val id = o.getString("id")
+                    val apiKey = runCatching {
+                        decrypt(prefs.getString("provider_key_$id", "").orEmpty())
+                    }.getOrDefault("")
+                    val modelsArr = o.optJSONArray("models") ?: JSONArray()
+                    val models = (0 until modelsArr.length()).mapNotNull { idx ->
+                        modelsArr.optString(idx).takeIf { it.isNotBlank() }
+                    }
+                    ModelProvider(
+                        id = id,
+                        name = o.optString("name", "未命名服务商"),
+                        baseUrl = o.optString("baseUrl", "https://api.openai.com/v1"),
+                        apiKey = apiKey,
+                        models = models,
+                        enabled = o.optBoolean("enabled", true)
+                    )
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        // Legacy migration from 19fa603
+        val legacyBase = prefs.getString("base", null)
+        val legacyModel = prefs.getString("model", "").orEmpty()
+        val legacySecret = prefs.getString("secret", "").orEmpty()
+        val legacyKey = runCatching { decrypt(legacySecret) }.getOrDefault("")
+        if (!legacyBase.isNullOrBlank() || legacyKey.isNotBlank() || legacyModel.isNotBlank()) {
+            val id = "legacy-default"
+            val migrated = listOf(
+                ModelProvider(
+                    id = id,
+                    name = "默认服务商",
+                    baseUrl = legacyBase ?: "https://api.openai.com/v1",
+                    apiKey = legacyKey,
+                    models = listOfNotNull(legacyModel.takeIf { it.isNotBlank() }),
+                    enabled = true
+                )
+            )
+            saveProviders(migrated)
+            if (legacyModel.isNotBlank()) {
+                saveTaskRoute(TaskType.DEFAULT, TaskRoute(id, legacyModel))
+            }
+            val legacyFriend = prefs.getString("friend_model", "").orEmpty()
+            if (legacyFriend.isNotBlank()) {
+                saveTaskRoute(TaskType.FRIEND, TaskRoute(id, legacyFriend))
+            }
+            val legacyState = prefs.getString("state_model", "").orEmpty()
+            if (legacyState.isNotBlank()) {
+                saveTaskRoute(TaskType.STATE, TaskRoute(id, legacyState))
+            }
+            return migrated
+        }
+
+        // Sensible starter template (disabled until key is filled)
+        return emptyList()
+    }
+
+    fun saveProviders(providers: List<ModelProvider>) {
+        val arr = JSONArray()
+        val editor = prefs.edit()
+        val validIds = providers.map { it.id }.toSet()
+
+        // Clean up keys for deleted providers
+        prefs.all.keys
+            .filter { it.startsWith("provider_key_") && it.removePrefix("provider_key_") !in validIds }
+            .forEach { editor.remove(it) }
+
+        providers.forEach { p ->
+            val modelsArr = JSONArray()
+            p.models.forEach { modelsArr.put(it) }
+            arr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name.trim().ifBlank { "未命名服务商" })
+                    .put("baseUrl", p.baseUrl.trim())
+                    .put("models", modelsArr)
+                    .put("enabled", p.enabled)
+            )
+            val encrypted = runCatching { encrypt(p.apiKey) }.getOrDefault("")
+            editor.putString("provider_key_${p.id}", encrypted)
+        }
+        editor.putString("providers_v2", arr.toString())
+        check(editor.commit()) { "服务商配置保存失败" }
+    }
+
+    fun newProviderId(): String = "prov_" + UUID.randomUUID().toString().take(8)
+
+    fun loadTaskRoutes(): Map<TaskType, TaskRoute> {
+        val raw = prefs.getString("task_routes_v2", null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            TaskType.entries.associateWith { type ->
+                val r = obj.optJSONObject(type.key)
+                if (r == null) TaskRoute()
+                else TaskRoute(
+                    providerId = r.optString("providerId", ""),
+                    model = r.optString("model", "")
+                )
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveTaskRoute(type: TaskType, route: TaskRoute) {
+        val current = loadTaskRoutes().toMutableMap()
+        current[type] = route
+        saveTaskRoutes(current)
+    }
+
+    fun saveTaskRoutes(routes: Map<TaskType, TaskRoute>) {
+        val obj = JSONObject()
+        routes.forEach { (type, route) ->
+            obj.put(
+                type.key,
+                JSONObject()
+                    .put("providerId", route.providerId)
+                    .put("model", route.model.trim())
+            )
+        }
+        check(prefs.edit().putString("task_routes_v2", obj.toString()).commit()) { "任务模型路由保存失败" }
+    }
+
+    fun resolveEndpoint(
+        task: TaskType,
+        providers: List<ModelProvider> = loadProviders(),
+        routes: Map<TaskType, TaskRoute> = loadTaskRoutes()
+    ): ResolvedEndpoint? {
+        val enabled = providers.filter { it.enabled && it.baseUrl.isNotBlank() && it.apiKey.isNotBlank() }
+        if (enabled.isEmpty()) return null
+
+        val direct = routes[task]
+        val defaultRoute = routes[TaskType.DEFAULT]
+
+        fun match(route: TaskRoute?): ResolvedEndpoint? {
+            if (route == null || route.model.isBlank()) return null
+            val prov = enabled.firstOrNull { it.id == route.providerId } ?: return null
+            return ResolvedEndpoint(prov, route.model)
+        }
+
+        return match(direct)
+            ?: match(defaultRoute)
+            ?: enabled.firstOrNull { it.models.isNotEmpty() }?.let { ResolvedEndpoint(it, it.models.first()) }
+    }
+
+    // Selected world
+    fun selectedWorldId(): String = prefs.getString("world", "").orEmpty()
+    fun saveSelectedWorldId(id: String) {
+        prefs.edit().putString("world", id).apply()
+    }
+
+    // Bookmarks
+    fun bookmarks(worldId: String): Set<String> =
+        prefs.getStringSet("bookmarks_$worldId", emptySet())?.toSet() ?: emptySet()
+
+    fun saveBookmarks(worldId: String, ids: Set<String>) {
+        check(prefs.edit().putStringSet("bookmarks_$worldId", ids).commit()) { "书签保存失败" }
+    }
+
+    // Reading Settings
+    fun loadReading(): ReadingSettings = ReadingSettings(
+        fontSize = prefs.getString("font_size", "17")?.toIntOrNull()?.coerceIn(14, 24) ?: 17,
+        lineHeight = prefs.getString("line_height", "28")?.toIntOrNull()?.coerceIn(24, 42) ?: 28,
+        letterSpacing = prefs.getString("letter_spacing", "0.5")?.toFloatOrNull()?.coerceIn(0f, 2f) ?: 0.5f,
+        showInnerThought = prefs.getBoolean("show_inner_thought", true),
+        narrativeStyle = prefs.getString("narrative_style", "auto") ?: "auto",
+        responseLength = prefs.getString("response_length", "medium") ?: "medium"
+    )
+
+    fun saveReading(s: ReadingSettings) {
+        prefs.edit()
+            .putString("font_size", s.fontSize.toString())
+            .putString("line_height", s.lineHeight.toString())
+            .putString("letter_spacing", s.letterSpacing.toString())
+            .putBoolean("show_inner_thought", s.showInnerThought)
+            .putString("narrative_style", s.narrativeStyle)
+            .putString("response_length", s.responseLength)
+            .apply()
+    }
+
+    // Appearance Settings
+    fun loadAppearance(): AppearanceSettings = AppearanceSettings(
+        themeId = prefs.getInt("theme_id", 0).coerceIn(0, 2),
+        globalBgPath = prefs.getString("global_bg_path", "").orEmpty(),
+        bgAlpha = prefs.getFloat("bg_alpha", 0.18f).coerceIn(0f, 0.85f),
+        bgBlur = prefs.getFloat("bg_blur", 12f).coerceIn(0f, 24f)
+    )
+
+    fun saveAppearance(s: AppearanceSettings) {
+        prefs.edit()
+            .putInt("theme_id", s.themeId)
+            .putString("global_bg_path", s.globalBgPath)
+            .putFloat("bg_alpha", s.bgAlpha)
+            .putFloat("bg_blur", s.bgBlur)
+            .apply()
+    }
+
+    fun worldBgPath(worldId: String): String =
+        prefs.getString("world_bg_$worldId", "").orEmpty()
+
+    fun saveWorldBgPath(worldId: String, path: String) {
+        prefs.edit().putString("world_bg_$worldId", path).apply()
+    }
+
+    fun customAvatarPath(worldId: String, characterId: String): String =
+        prefs.getString("avatar_${worldId}_$characterId", "").orEmpty()
+
+    fun saveCustomAvatarPath(worldId: String, characterId: String, path: String) {
+        prefs.edit().putString("avatar_${worldId}_$characterId", path).apply()
+    }
+
+    // Proactive NPC Messaging
+    fun loadProactive(): ProactiveSettings = ProactiveSettings(
+        enabled = prefs.getBoolean("proactive_enabled", true),
+        minTurnsCooldown = prefs.getInt("proactive_cooldown", 2).coerceIn(1, 10),
+        triggerChancePercent = prefs.getInt("proactive_chance", 35).coerceIn(5, 100)
+    )
+
+    fun saveProactive(s: ProactiveSettings) {
+        prefs.edit()
+            .putBoolean("proactive_enabled", s.enabled)
+            .putInt("proactive_cooldown", s.minTurnsCooldown)
+            .putInt("proactive_chance", s.triggerChancePercent)
+            .apply()
+    }
+
+    fun isCharacterMuted(worldId: String, characterId: String): Boolean =
+        prefs.getBoolean("mute_${worldId}_$characterId", false)
+
+    fun setCharacterMuted(worldId: String, characterId: String, muted: Boolean) {
+        prefs.edit().putBoolean("mute_${worldId}_$characterId", muted).apply()
+    }
+}
