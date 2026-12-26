@@ -118,7 +118,7 @@ private fun loadChapterIndex(context:Context,worldId:String):List<SourceChapter>
  }.getOrDefault(emptyList())
 }
 
-@Composable private fun FriendPanel(world:World,store:Store,base:String,key:String,model:String){
+@Composable private fun ColumnScope.FriendPanel(world:World,store:Store,base:String,key:String,model:String){
  val context=LocalContext.current
  val prefs=remember(context){context.getSharedPreferences("friend_history",Context.MODE_PRIVATE)}
  val head by remember(world.id){store.observeHead(world.id)}.collectAsState(initial=null)
