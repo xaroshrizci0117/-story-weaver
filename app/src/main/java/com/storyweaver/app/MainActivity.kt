@@ -47,7 +47,7 @@ import kotlinx.coroutines.flow.first
 import org.json.*
 import java.util.UUID
 class MainActivity:ComponentActivity(){
- override fun onCreate(savedInstanceState:Bundle?){super.onCreate(savedInstanceState);val db=Room.databaseBuilder(applicationContext,WeaverDb::class.java,"weaver.db").build();setContent{Weaver(db.store())}}
+ override fun onCreate(savedInstanceState:Bundle?){super.onCreate(savedInstanceState);val db=openWeaverDb(applicationContext);setContent{Weaver(db.store())}}
 }
 private class ModelConfig(context: Context) {
  private val prefs=context.getSharedPreferences("model_config",Context.MODE_PRIVATE)
