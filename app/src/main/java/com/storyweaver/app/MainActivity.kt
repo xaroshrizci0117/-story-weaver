@@ -140,7 +140,7 @@ private fun loadChapterIndex(context:Context,worldId:String):List<SourceChapter>
   LazyColumn{items(known){c->Card(onClick={selected=c},modifier=Modifier.fillMaxWidth().padding(vertical=4.dp)){Row(Modifier.padding(12.dp),verticalAlignment=Alignment.CenterVertically){CharacterAvatar(c);Text(c.name,Modifier.padding(start=12.dp))}}}}
  }else{
   val storageKey="chat:"+world.id+":"+node+":"+character.id
-  var messages by remember(storageKey){mutableStateOf(runCatching{JSONArray(prefs.getString(storageKey,"[]"))}.getOrDefault(JSONArray()))}
+  var messages by remember(storageKey,path){mutableStateOf(runCatching{val inherited=path.asReversed().firstNotNullOfOrNull{t->prefs.getString("chat:"+world.id+":"+t.id+":"+character.id,null)};JSONArray(inherited?:prefs.getString(storageKey,"[]"))}.getOrDefault(JSONArray()))}
   Row(verticalAlignment=Alignment.CenterVertically){TextButton(enabled=!busy,onClick={selected=null}){Text("返回")};CharacterAvatar(character);Text(character.name)}
   LazyColumn(Modifier.weight(1f)){items(messages.length()){i->val m=messages.getJSONObject(i);Text((if(m.optString("role")=="user")"你：" else character.name+"：")+m.optString("content"),Modifier.padding(8.dp))}}
   Row(verticalAlignment=Alignment.CenterVertically){OutlinedTextField(draft,{draft=it},modifier=Modifier.weight(1f),placeholder={Text("发送私信")});Button(enabled=!busy&&draft.isNotBlank()&&model.isNotBlank(),onClick={val sent=draft;busy=true;scope.launch{try{
