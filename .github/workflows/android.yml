@@ -62,7 +62,8 @@ jobs:
             adb shell am start -W -n com.storyweaver.app/.MainActivity
             sleep 5
             adb shell pidof com.storyweaver.app
-            adb shell run-as com.storyweaver.app sh -c 'echo retained > files/upgrade_probe'
+            adb shell run-as com.storyweaver.app mkdir -p files
+            printf 'retained\n' | adb shell -T run-as com.storyweaver.app tee files/upgrade_probe
             adb shell am force-stop com.storyweaver.app
             adb install -r app/build/outputs/apk/debug/app-debug.apk
             adb shell run-as com.storyweaver.app cat files/upgrade_probe | grep -x retained
