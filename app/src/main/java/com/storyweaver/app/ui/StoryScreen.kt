@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.storyweaver.app.data.AppConfig
 import com.storyweaver.app.data.AppearanceSettings
+import com.storyweaver.app.data.ARRIVAL_OUT_OF_NOWHERE
 import com.storyweaver.app.data.Character
 import com.storyweaver.app.data.FriendMessage
 import com.storyweaver.app.data.ReadingSettings
@@ -80,6 +81,7 @@ import com.storyweaver.app.network.recordUsage
 import com.storyweaver.app.network.stripJsonFence
 import com.storyweaver.app.world.continuationMessage
 import com.storyweaver.app.world.cutReplyAt
+import com.storyweaver.app.world.isDisconnectedChapterJump
 import com.storyweaver.app.world.matchSpeaker
 import com.storyweaver.app.world.readChapterParagraphs
 import com.storyweaver.app.world.replyParagraphs
@@ -178,6 +180,7 @@ fun StoryScreen(
             try {
                 check(store.head(world.id)?.turnId == parentId) { "剧情分支已改变，请重新发送" }
                 val previous = parentId?.let { store.snapshot(world.id, it) }
+                val abruptArrival = previous?.arrival == ARRIVAL_OUT_OF_NOWHERE
                 val parent = parentId?.let { id ->
                     committedParent?.takeIf { it.id == id } ?: turns.firstOrNull { it.id == id }
                         ?: requireNotNull(store.turns(world.id).first().firstOrNull { it.id == id })
@@ -203,12 +206,22 @@ fun StoryScreen(
                     else -> "自动贴合原著的叙事语气与节奏。"
                 }
                 val systemContent = buildString {
-                    appendLine(player.addressInstruction())
+                    if (abruptArrival) {
+                        appendLine("玩家资料中的昵称仅供系统识别，在场角色此时并不知晓，除非玩家在本次行动中自报姓名。")
+                    } else {
+                        appendLine(player.addressInstruction())
+                    }
                     appendLine("你是小说世界旁白与NPC。保持人物设定与因果，绝不替玩家行动或决定台词。")
                     appendLine("无论原著角色还是新增原创角色，发言必须单独一行，使用「角色姓名：动作与台词」格式。台词放进引号内，动作神态放在引号外。纯旁白另起一行，不要加角色名或冒号。")
                     previous?.sourceChapter?.let { source ->
                         appendLine("【当前所在原著章节】《${source.substringAfter('/')}》")
                         appendLine("卷章：$source。严格承接最后一段之后的时间、地点和在场人物。严禁跳回其他章节或之前的日期。")
+                    }
+                    if (abruptArrival) {
+                        appendLine("【本轮特殊情况：玩家凭空出现】")
+                        appendLine("玩家不是本场景原有角色，而是毫无征兆地突然出现在当前地点的陌生人；在场角色没有看到玩家靠近，也没有人引荐。")
+                        appendLine("本轮回复必须让旁白与在场角色明显表现出惊讶、错愕、警惕或疑惑：先注意到这个莫名其妙出现的人，再追问其身份、来意或如何进入此处。")
+                        appendLine("禁止把玩家当作熟人自然搭话；除非玩家在本次行动中已自报姓名，否则禁止直接称呼玩家昵称或表现出早已认识玩家；禁止替玩家解释或合理化其出现方式。此要求仅限本轮，本轮之后剧情可自然发展。")
                     }
                     appendLine(styleHint)
                     appendLine(lengthHint)
@@ -228,7 +241,7 @@ fun StoryScreen(
                     msgs.put(JSONObject().put("role", "assistant").put("content", t.reply))
                 }
                 val finalAction = withContext(Dispatchers.Default) {
-                    continuationMessage(previous?.sourceChapter, parent?.reply.orEmpty(), playerAction)
+                    continuationMessage(previous?.sourceChapter, parent?.reply.orEmpty(), playerAction, abruptArrival)
                 }
                 msgs.put(JSONObject().put("role", "user").put("content", finalAction))
 
@@ -379,9 +392,13 @@ fun StoryScreen(
             try {
                 val reply = withContext(Dispatchers.IO) { readChapterParagraphs(chapter.file).joinToString("\n") }
                 val previous = expectedHead?.let { store.snapshot(world.id, it) }
+                val disconnected = isDisconnectedChapterJump(
+                    previous?.sourceChapter, chapter.volume, chapter.title, chapters
+                )
                 val root = Turn(UUID.randomUUID().toString(), world.id, null, "", reply, System.currentTimeMillis())
                 store.jumpToSource(expectedHead, root, StateSnapshot(world.id, root.id,
-                    previous?.playerJson ?: "{}", "{}", "{}", "${chapter.volume}/${chapter.title}"))
+                    previous?.playerJson ?: "{}", "{}", "{}", "${chapter.volume}/${chapter.title}",
+                    arrival = if (disconnected) ARRIVAL_OUT_OF_NOWHERE else null))
                 scrollTarget = root.id to 0
                 searchOpen = false
                 onlyMarked = false
@@ -610,15 +627,17 @@ fun StoryScreen(
                 // Room emits the head and the turn list independently.
                 if (target != null && groups.none { it.first.id == target.first }) return@LaunchedEffect
                 if (target == null && lastDisplayedHead == current && preview.isEmpty()) return@LaunchedEffect
-                val mark = target ?: readingPosition?.takeIf { lastDisplayedHead == null || it.first == current }
-                val group = groups.indexOfFirst { it.first.id == mark?.first }
                 when {
                     target == null && preview.isNotEmpty() -> listState.scrollToItem(totalRows)
-                    group >= 0 && mark != null -> {
-                        val start = groups.take(group).sumOf { it.second.size }
-                        listState.scrollToItem(start + mark.second.coerceIn(groups[group].second.indices))
+                    target != null -> {
+                        val group = groups.indexOfFirst { it.first.id == target.first }
+                        if (group >= 0) {
+                            val start = groups.take(group).sumOf { it.second.size }
+                            listState.scrollToItem(start + target.second.coerceIn(groups[group].second.indices))
+                        }
                     }
-                    groups.size == 1 && groups.first().first.player.isEmpty() -> listState.scrollToItem(0)
+                    // Entering the world (or a freshly committed turn) always lands on the newest dialogue,
+                    // never on the saved fork point at the start of a changed branch.
                     totalRows > 0 -> listState.scrollToItem(totalRows - 1)
                 }
                 lastDisplayedHead = current

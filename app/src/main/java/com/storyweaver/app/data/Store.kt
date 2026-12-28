@@ -20,6 +20,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
 
+/** Marks the chapter root of a jump that landed outside the current chapter's continuity. */
+const val ARRIVAL_OUT_OF_NOWHERE = "out_of_nowhere"
+
 @Entity
 data class World(
     @PrimaryKey val id: String,
@@ -59,7 +62,8 @@ data class StateSnapshot(
     val playerJson: String,
     val npcJson: String,
     val worldJson: String,
-    val sourceChapter: String?
+    val sourceChapter: String?,
+    val arrival: String? = null
 )
 
 @Entity
@@ -295,7 +299,7 @@ interface Store {
         FriendMessage::class,
         UsageRecord::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class WeaverDb : RoomDatabase() {
@@ -350,7 +354,13 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `StateSnapshot` ADD COLUMN `arrival` TEXT")
+    }
+}
+
 fun openWeaverDb(context: Context): WeaverDb =
     Room.databaseBuilder(context.applicationContext, WeaverDb::class.java, "weaver.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
         .build()

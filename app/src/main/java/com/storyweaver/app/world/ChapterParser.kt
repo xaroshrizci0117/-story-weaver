@@ -38,7 +38,26 @@ fun cutReplyAt(reply: String, paragraphIndex: Int, clickedText: String): String 
     return prefix.joinToString("\n")
 }
 
-fun continuationMessage(sourceChapter: String?, parentReply: String, action: String): String {
+/**
+ * A chapter jump counts as disconnected when the target does not continue the chapter the
+ * player is currently in. Sequential neighbours (even across a volume boundary) stay continuous;
+ * jumping from free play, skipping chapters or landing on an unknown chapter is disconnected.
+ */
+fun isDisconnectedChapterJump(
+    currentChapter: String?,
+    targetVolume: String,
+    targetTitle: String,
+    chapters: List<SourceChapter>
+): Boolean {
+    if (currentChapter.isNullOrBlank()) return true
+    val currentIndex = chapters.indexOfFirst { "${it.volume}/${it.title}" == currentChapter }
+    val targetIndex = chapters.indexOfFirst { it.volume == targetVolume && it.title == targetTitle }
+    if (currentIndex < 0 || targetIndex < 0) return true
+    if (currentIndex == targetIndex) return false
+    return kotlin.math.abs(targetIndex - currentIndex) > 1
+}
+
+fun continuationMessage(sourceChapter: String?, parentReply: String, action: String, unexpectedArrival: Boolean = false): String {
     val recent = replyParagraphs(parentReply).takeLast(3)
     if (recent.isEmpty()) return action.ifBlank { "继续剧情" }
     // The clicked paragraph is always complete, even when it alone exceeds the history budget.
@@ -54,6 +73,9 @@ fun continuationMessage(sourceChapter: String?, parentReply: String, action: Str
         appendLine(recent.subList(start, recent.size).joinToString("\n"))
         appendLine("【玩家此时插话/行动】${action.ifBlank { "继续剧情" }}")
         append("必须紧接【刚刚发生的原文】最后一句现场继续演绎角色反应与后续剧情；绝不要重复已写过的段落，绝不要跳回其他章节、开篇或之前的日期。世界设定仅作人物与背景参考，当前场景一律以上述原文为准。")
+        if (unexpectedArrival) {
+            append("【突兀登场】玩家是毫无征兆突然出现在此场景的陌生人，之前并未在场：本轮必须先写出旁白与在场角色对这个突然出现之人的错愕、惊讶、警惕或质询，不要把玩家当成熟人，不要直接称呼玩家昵称，也不要替玩家解释来历；只限本轮，之后可自然发展。")
+        }
     }
 }
 
