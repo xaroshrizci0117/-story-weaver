@@ -29,8 +29,17 @@ data class ModelProvider(
     val baseUrl: String,
     val apiKey: String,
     val models: List<String> = emptyList(),
-    val enabled: Boolean = true
-)
+    val enabled: Boolean = true,
+    val availableModels: List<String> = models
+) {
+    fun withDiscoveredModels(discovered: List<String>): ModelProvider =
+        copy(availableModels = (models + discovered).distinct())
+}
+
+data class WorldPlayer(val nickname: String = "玩家", val avatarPath: String = "") {
+    fun addressInstruction(): String =
+        "当前世界的玩家昵称为${JSONObject.quote(nickname)}。角色直接称呼玩家时请使用这个昵称。"
+}
 
 data class TaskRoute(
     val providerId: String = "",
@@ -116,6 +125,7 @@ class AppConfig(context: Context) {
         if (!raw.isNullOrBlank()) {
             return runCatching {
                 val arr = JSONArray(raw)
+                val routes = loadTaskRoutes().values
                 (0 until arr.length()).map { i ->
                     val o = arr.getJSONObject(i)
                     val id = o.getString("id")
@@ -126,12 +136,19 @@ class AppConfig(context: Context) {
                     val models = (0 until modelsArr.length()).mapNotNull { idx ->
                         modelsArr.optString(idx).takeIf { it.isNotBlank() }
                     }
+                    val catalog = o.optJSONArray("availableModels")
+                    // Older versions also allowed routes to reference a manually configured ID.
+                    val selected = if (catalog == null) (models + routes.filter { it.providerId == id }
+                        .map { it.model }.filter { it.isNotBlank() }).distinct() else models.distinct()
+                    val available = if (catalog == null) selected else
+                        (selected + (0 until catalog.length()).map { catalog.optString(it) }.filter { it.isNotBlank() }).distinct()
                     ModelProvider(
                         id = id,
                         name = o.optString("name", "未命名服务商"),
                         baseUrl = o.optString("baseUrl", "https://api.openai.com/v1"),
                         apiKey = apiKey,
-                        models = models,
+                        models = selected,
+                        availableModels = available,
                         enabled = o.optBoolean("enabled", true)
                     )
                 }
@@ -151,7 +168,8 @@ class AppConfig(context: Context) {
                     name = "默认服务商",
                     baseUrl = legacyBase ?: "https://api.openai.com/v1",
                     apiKey = legacyKey,
-                    models = listOfNotNull(legacyModel.takeIf { it.isNotBlank() }),
+                    models = listOf(legacyModel, prefs.getString("friend_model", "").orEmpty(),
+                        prefs.getString("state_model", "").orEmpty()).filter { it.isNotBlank() }.distinct(),
                     enabled = true
                 )
             )
@@ -193,9 +211,10 @@ class AppConfig(context: Context) {
                     .put("name", p.name.trim().ifBlank { "未命名服务商" })
                     .put("baseUrl", p.baseUrl.trim())
                     .put("models", modelsArr)
+                    .put("availableModels", JSONArray(p.availableModels))
                     .put("enabled", p.enabled)
             )
-            val encrypted = runCatching { encrypt(p.apiKey) }.getOrDefault("")
+            val encrypted = encrypt(p.apiKey)
             editor.putString("provider_key_${p.id}", encrypted)
         }
         editor.putString("providers_v2", arr.toString())
@@ -243,21 +262,18 @@ class AppConfig(context: Context) {
         providers: List<ModelProvider> = loadProviders(),
         routes: Map<TaskType, TaskRoute> = loadTaskRoutes()
     ): ResolvedEndpoint? {
-        val enabled = providers.filter { it.enabled && it.baseUrl.isNotBlank() && it.apiKey.isNotBlank() }
-        if (enabled.isEmpty()) return null
+        return selectEndpoint(task, providers, routes)
+    }
 
-        val direct = routes[task]
-        val defaultRoute = routes[TaskType.DEFAULT]
+    fun player(worldId: String) = WorldPlayer(
+        prefs.getString("player_name_$worldId", null) ?: "玩家",
+        prefs.getString("player_avatar_$worldId", "").orEmpty()
+    )
 
-        fun match(route: TaskRoute?): ResolvedEndpoint? {
-            if (route == null || route.model.isBlank()) return null
-            val prov = enabled.firstOrNull { it.id == route.providerId } ?: return null
-            return ResolvedEndpoint(prov, route.model)
-        }
-
-        return match(direct)
-            ?: match(defaultRoute)
-            ?: enabled.firstOrNull { it.models.isNotEmpty() }?.let { ResolvedEndpoint(it, it.models.first()) }
+    fun savePlayer(worldId: String, player: WorldPlayer) {
+        require(worldId.isNotBlank() && player.nickname.isNotBlank())
+        check(prefs.edit().putString("player_name_$worldId", player.nickname)
+            .putString("player_avatar_$worldId", player.avatarPath).commit()) { "玩家资料保存失败" }
     }
 
     // Selected world
@@ -385,4 +401,24 @@ class AppConfig(context: Context) {
     fun setCharacterMuted(worldId: String, characterId: String, muted: Boolean) {
         prefs.edit().putBoolean("mute_${worldId}_$characterId", muted).apply()
     }
+}
+
+internal fun selectEndpoint(
+    task: TaskType, providers: List<ModelProvider>, routes: Map<TaskType, TaskRoute>
+): ResolvedEndpoint? {
+    val enabled = providers.filter { it.enabled && it.baseUrl.isNotBlank() && it.apiKey.isNotBlank() }
+    if (enabled.isEmpty()) return null
+
+    val direct = routes[task]
+    val defaultRoute = routes[TaskType.DEFAULT]
+
+    fun match(route: TaskRoute?): ResolvedEndpoint? {
+        if (route == null || route.model.isBlank()) return null
+        val prov = enabled.firstOrNull { it.id == route.providerId && route.model in it.models } ?: return null
+        return ResolvedEndpoint(prov, route.model)
+    }
+
+    return match(direct)
+        ?: match(defaultRoute)
+        ?: enabled.firstOrNull { it.models.isNotEmpty() }?.let { ResolvedEndpoint(it, it.models.first()) }
 }

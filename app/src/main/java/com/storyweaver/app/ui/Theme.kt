@@ -199,7 +199,11 @@ fun CharacterAvatar(
     overridePath: String = "",
     size: Dp = 38.dp
 ) {
-    val resolvedPath = overridePath.ifBlank { character.avatar }
+    AvatarImage(character.name, overridePath.ifBlank { character.avatar }, size)
+}
+
+@Composable
+internal fun AvatarImage(name: String, resolvedPath: String, size: Dp) {
     val bitmap = remember(resolvedPath) {
         runCatching {
             if (resolvedPath.isBlank() || !File(resolvedPath).isFile) null
@@ -212,7 +216,7 @@ fun CharacterAvatar(
     if (bitmap != null) {
         Image(
             bitmap = bitmap,
-            contentDescription = character.name,
+            contentDescription = name,
             modifier = Modifier.size(size).clip(CircleShape),
             contentScale = ContentScale.Crop
         )
@@ -225,7 +229,7 @@ fun CharacterAvatar(
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = character.name.take(1).ifBlank { "?" },
+                text = name.take(1).ifBlank { "?" },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Medium

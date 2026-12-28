@@ -27,6 +27,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -50,6 +56,7 @@ import com.storyweaver.app.data.Store
 import com.storyweaver.app.data.TaskType
 import com.storyweaver.app.data.Turn
 import com.storyweaver.app.data.World
+import com.storyweaver.app.data.WorldPlayer
 import com.storyweaver.app.data.branchPath
 import com.storyweaver.app.data.filterMessagesForBranch
 import com.storyweaver.app.network.UsageMetrics
@@ -110,6 +117,7 @@ suspend fun maybeTriggerProactiveMessage(
     }
 
     val systemPrompt = buildString {
+        appendLine(config.player(world.id).addressInstruction())
         appendLine("你是${chosen.name}。你与玩家互为好友，现在你准备主动给玩家发一条简短的私信（1到2句话）。")
         appendLine("你可以根据近期剧情和当前关系进行问候、关心、分享线索、吐槽或发出邀请。")
         appendLine("严格遵守：不替玩家行动，不泄露你不可能知道的秘密或未来剧情，只输出私信正文，不要加引号或姓名。")
@@ -153,6 +161,9 @@ suspend fun maybeTriggerProactiveMessage(
 
 @Composable
 fun FriendsScreen(
+    player: WorldPlayer,
+    onPlayerProfile: () -> Unit,
+    onChatVisibility: (Boolean) -> Unit,
     world: World?,
     store: Store,
     config: AppConfig,
@@ -196,7 +207,7 @@ fun FriendsScreen(
         }
     }
 
-    var selected by remember(world.id) { mutableStateOf<Character?>(null) }
+    var selectedId by rememberSaveable(world.id) { mutableStateOf<String?>(null) }
     var showProfileCard by remember { mutableStateOf<Character?>(null) }
     var draft by remember(world.id, node) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -205,13 +216,18 @@ fun FriendsScreen(
     LaunchedEffect(initialCharacterId, friends) {
         if (!initialCharacterId.isNullOrBlank()) {
             friends.firstOrNull { it.id == initialCharacterId }?.let {
-                selected = it
+                selectedId = it.id
                 onConsumeInitialCharacter()
             }
         }
     }
 
-    val activeChar = selected?.takeIf { selectedFriend -> friends.any { it.id == selectedFriend.id } }
+    val activeChar = friends.firstOrNull { it.id == selectedId }
+    DisposableEffect(world.id, activeChar?.id) {
+        onChatVisibility(activeChar != null)
+        onDispose { onChatVisibility(false) }
+    }
+    BackHandler(enabled = activeChar != null) { if (!busy) selectedId = null }
     if (activeChar == null) {
         Column(
             modifier = Modifier
@@ -251,7 +267,7 @@ fun FriendsScreen(
                         val customAvatar = resolvedAvatar(config, c)
 
                         Card(
-                            onClick = { selected = c },
+                            onClick = { selectedId = c.id },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(18.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -311,7 +327,7 @@ fun FriendsScreen(
             }
         }
 
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
             // Header
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -322,7 +338,7 @@ fun FriendsScreen(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(enabled = !busy, onClick = { selected = null }) {
+                    IconButton(enabled = !busy, onClick = { selectedId = null }) {
                         Icon(WeaverIcons.Back, contentDescription = "返回")
                     }
                     CharacterAvatar(activeChar, overridePath = customAvatar, size = 34.dp)
@@ -361,19 +377,16 @@ fun FriendsScreen(
                     }
                 }
                 items(chatMessages, key = { it.id }) { m ->
-                    val isUser = m.role == "user"
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
-                        verticalAlignment = Alignment.Top
+                    if (m.role == "user") {
+                        PlayerMessage(player, m.content, palette, onPlayerProfile)
+                    } else Row(
+                        modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top
                     ) {
-                        if (!isUser) {
-                            CharacterAvatar(activeChar, overridePath = customAvatar, size = 30.dp)
-                            Spacer(Modifier.width(8.dp))
-                        }
+                        CharacterAvatar(activeChar, overridePath = customAvatar, size = 30.dp)
+                        Spacer(Modifier.width(8.dp))
                         Surface(
                             shape = RoundedCornerShape(18.dp),
-                            color = if (isUser) palette.userBubbleBg else palette.bubbleBg,
+                            color = palette.bubbleBg,
                             shadowElevation = 0.5.dp,
                             modifier = Modifier.widthIn(max = 280.dp)
                         ) {
@@ -387,7 +400,7 @@ fun FriendsScreen(
                                 }
                                 Text(
                                     text = m.content,
-                                    color = if (isUser) palette.userBubbleText else palette.dialogueColor,
+                                    color = palette.dialogueColor,
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                             }
@@ -440,6 +453,7 @@ fun FriendsScreen(
                                         "玩家：${turn.player}\n剧情：${turn.reply.takeLast(400)}"
                                     }
                                     val systemPrompt = buildString {
+                                        appendLine(player.addressInstruction())
                                         appendLine("你是${activeChar.name}。以角色身份与玩家私聊，不替玩家行动。")
                                         appendLine("仅依据已知剧情与当前关系，不泄露未来或你未知的秘密。")
                                         if (activeChar.persona.isNotBlank()) {
@@ -512,6 +526,6 @@ fun FriendsScreen(
     showProfileCard?.let { character ->
         CharacterProfile(character, node, snapshot, store, config,
             onDismiss = { showProfileCard = null },
-            onChat = { selected = character; showProfileCard = null })
+            onChat = { selectedId = character.id; showProfileCard = null })
     }
 }

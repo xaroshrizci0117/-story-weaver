@@ -33,6 +33,8 @@ import com.storyweaver.app.data.AppConfig
 import com.storyweaver.app.data.Store
 import com.storyweaver.app.data.TaskType
 import com.storyweaver.app.data.World
+import com.storyweaver.app.data.WorldPlayer
+import com.storyweaver.app.ui.PlayerProfile
 import com.storyweaver.app.data.openWeaverDb
 import com.storyweaver.app.ui.FriendsScreen
 import com.storyweaver.app.ui.ProfileScreen
@@ -83,7 +85,10 @@ private fun WeaverApp(store: Store) {
     val stateEndpoint = remember(providers, taskRoutes) { config.resolveEndpoint(TaskType.STATE, providers, taskRoutes) }
     val friendEndpoint = remember(providers, taskRoutes) { config.resolveEndpoint(TaskType.FRIEND, providers, taskRoutes) }
 
-    val showBottomBar = tab != 0 || activeWorld == null
+    var player by remember(activeWorld?.id) { mutableStateOf(activeWorld?.let { config.player(it.id) } ?: WorldPlayer()) }
+    var profileOpen by rememberSaveable(selectedWorldId) { mutableStateOf(false) }
+    var inPrivateChat by remember(activeWorld?.id) { mutableStateOf(false) }
+    val showBottomBar = (tab != 0 || activeWorld == null) && !(tab == 2 && inPrivateChat)
 
     MaterialTheme(
         colorScheme = palette.colorScheme,
@@ -119,6 +124,8 @@ private fun WeaverApp(store: Store) {
                             )
                         } else {
                             StoryScreen(
+                                player = player,
+                                onPlayerProfile = { profileOpen = true },
                                 world = w,
                                 store = store,
                                 config = config,
@@ -158,6 +165,9 @@ private fun WeaverApp(store: Store) {
                     )
 
                     2 -> FriendsScreen(
+                        player = player,
+                        onPlayerProfile = { profileOpen = true },
+                        onChatVisibility = { inPrivateChat = it },
                         world = activeWorld,
                         store = store,
                         config = config,
@@ -168,6 +178,9 @@ private fun WeaverApp(store: Store) {
                     )
 
                     3 -> ProfileScreen(
+                        world = activeWorld,
+                        player = player,
+                        onPlayerProfile = { profileOpen = true },
                         store = store,
                         config = config,
                         providers = providers,
@@ -181,6 +194,13 @@ private fun WeaverApp(store: Store) {
                         onAppearanceChanged = { appearance = it },
                         onProactiveChanged = { proactive = it }
                     )
+                }
+
+                activeWorld?.takeIf { profileOpen }?.let { world ->
+                    PlayerProfile(world, player, onClose = { profileOpen = false }) { updated ->
+                        config.savePlayer(world.id, updated)
+                        player = updated
+                    }
                 }
 
                 // Floating capsule bottom navigation bar (hidden inside active story chat)

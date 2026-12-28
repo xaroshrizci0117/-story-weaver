@@ -72,6 +72,7 @@ import com.storyweaver.app.data.Store
 import com.storyweaver.app.data.TaskType
 import com.storyweaver.app.data.Turn
 import com.storyweaver.app.data.World
+import com.storyweaver.app.data.WorldPlayer
 import com.storyweaver.app.data.branchPath
 import com.storyweaver.app.network.UsageMetrics
 import com.storyweaver.app.network.WeaverApi
@@ -102,6 +103,8 @@ private data class ParagraphSelection(val turn: Turn, val index: Int, val text: 
 
 @Composable
 fun StoryScreen(
+    player: WorldPlayer,
+    onPlayerProfile: () -> Unit,
     world: World,
     store: Store,
     config: AppConfig,
@@ -200,6 +203,7 @@ fun StoryScreen(
                     else -> "自动贴合原著的叙事语气与节奏。"
                 }
                 val systemContent = buildString {
+                    appendLine(player.addressInstruction())
                     appendLine("你是小说世界旁白与NPC。保持人物设定与因果，绝不替玩家行动或决定台词。")
                     appendLine("无论原著角色还是新增原创角色，发言必须单独一行，使用「角色姓名：动作与台词」格式。台词放进引号内，动作神态放在引号外。纯旁白另起一行，不要加角色名或冒号。")
                     previous?.sourceChapter?.let { source ->
@@ -657,23 +661,7 @@ fun StoryScreen(
                             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 // Player message bubble
                                 if (index == 0 && t.player.isNotBlank()) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.End
-                                    ) {
-                                        Surface(
-                                            shape = RoundedCornerShape(18.dp),
-                                            color = palette.userBubbleBg,
-                                            modifier = Modifier.widthIn(max = 290.dp)
-                                        ) {
-                                            Text(
-                                                text = t.player,
-                                                color = palette.userBubbleText,
-                                                style = MaterialTheme.typography.bodyLarge,
-                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                                            )
-                                        }
-                                    }
+                                    PlayerMessage(player, t.player, palette, onPlayerProfile, Modifier.padding(end = 16.dp))
                                 }
 
                                 StoryParagraph(

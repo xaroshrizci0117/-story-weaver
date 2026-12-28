@@ -69,3 +69,4 @@ jobs:
             adb shell am start -W -n com.storyweaver.app/.MainActivity
             sleep 5
             adb shell pidof com.storyweaver.app
+            gradle :app:connectedDebugAndroidTest --stacktrace

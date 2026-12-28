@@ -46,10 +46,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.storyweaver.app.data.AppConfig
 import com.storyweaver.app.data.AppearanceSettings
+import com.storyweaver.app.data.World
+import com.storyweaver.app.data.WorldPlayer
 import com.storyweaver.app.data.ModelProvider
 import com.storyweaver.app.data.ProactiveSettings
 import com.storyweaver.app.data.ReadingSettings
@@ -68,6 +69,9 @@ private enum class ProfilePage {
 
 @Composable
 fun ProfileScreen(
+    world: World?,
+    player: WorldPlayer,
+    onPlayerProfile: () -> Unit,
     store: Store,
     config: AppConfig,
     providers: List<ModelProvider>,
@@ -132,7 +136,7 @@ fun ProfileScreen(
         when (page) {
             ProfilePage.MENU -> {
                 val defaultRoute = taskRoutes[TaskType.DEFAULT]
-                val defaultProvider = providers.firstOrNull { it.id == defaultRoute?.providerId }
+                val defaultProvider = providers.firstOrNull { it.id == defaultRoute?.providerId && defaultRoute?.model in it.models && it.enabled }
 
                 Column(
                     modifier = Modifier
@@ -140,6 +144,20 @@ fun ProfileScreen(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    if (world != null) {
+                        Card(onClick = onPlayerProfile, modifier = Modifier.fillMaxWidth()) {
+                            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                AvatarImage(player.nickname, player.avatarPath, 50.dp)
+                                Column {
+                                    Text(player.nickname, style = MaterialTheme.typography.titleMedium)
+                                    Text("${world.name} · 玩家主页", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    } else {
+                        Text("选择世界后即可设置玩家头像和昵称。", style = MaterialTheme.typography.bodySmall)
+                    }
                     MenuGroupCard(
                         title = "模型与服务",
                         items = listOf(
@@ -222,7 +240,7 @@ fun ProfileScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                         Text(
-                                            "模型数：${p.models.size} · Key：${if (p.apiKey.isNotBlank()) "已加密保存" else "未填写"}",
+                                            "已选模型：${p.models.size}/${p.availableModels.size} · Key：${if (p.apiKey.isNotBlank()) "已加密保存" else "未填写"}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -238,23 +256,6 @@ fun ProfileScreen(
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(onClick = { editing = p }) { Text("编辑") }
-                                    TextButton(enabled = !busy, onClick = {
-                                        busy = true
-                                        status = "正在获取 ${p.name} 模型列表…"
-                                        scope.launch {
-                                            try {
-                                                val list = WeaverApi(p).fetchModels()
-                                                val updated = providers.map { if (it.id == p.id) it.copy(models = list) else it }
-                                                config.saveProviders(updated)
-                                                onProvidersChanged(updated)
-                                                status = "${p.name} 获取到 ${list.size} 个模型"
-                                            } catch (e: Exception) {
-                                                status = e.message ?: "获取模型失败"
-                                            } finally {
-                                                busy = false
-                                            }
-                                        }
-                                    }) { Text("获取模型") }
                                     TextButton(enabled = !busy && p.models.isNotEmpty(), onClick = {
                                         busy = true
                                         status = "正在测试 ${p.name} 连接…"
@@ -286,60 +287,14 @@ fun ProfileScreen(
                 }
 
                 editing?.let { draft ->
-                    var nameText by remember(draft.id) { mutableStateOf(draft.name) }
-                    var urlText by remember(draft.id) { mutableStateOf(draft.baseUrl) }
-                    var keyText by remember(draft.id) { mutableStateOf(draft.apiKey) }
-                    var customModelText by remember(draft.id) { mutableStateOf(draft.models.joinToString(", ")) }
-
-                    AlertDialog(
-                        onDismissRequest = { editing = null },
-                        title = { Text(if (providers.any { it.id == draft.id }) "编辑服务商" else "添加服务商") },
-                        text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(nameText, { nameText = it }, label = { Text("名称（如 OpenAI / DeepSeek）") }, singleLine = true)
-                                OutlinedTextField(urlText, { urlText = it }, label = { Text("API 地址（含 /v1）") }, singleLine = true)
-                                OutlinedTextField(
-                                    keyText,
-                                    { keyText = it },
-                                    label = { Text("API Key（Keystore 加密保存）") },
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    singleLine = true
-                                )
-                                OutlinedTextField(
-                                    customModelText,
-                                    { customModelText = it },
-                                    label = { Text("模型列表（逗号分隔，可自动获取）") },
-                                    maxLines = 3
-                                )
-                            }
-                        },
-                        confirmButton = {
-                            TextButton(
-                                enabled = urlText.isNotBlank() && keyText.isNotBlank(),
-                                onClick = {
-                                    val models = customModelText.split(",", "，", "\n")
-                                        .map { it.trim() }
-                                        .filter { it.isNotBlank() }
-                                        .distinct()
-                                    val item = draft.copy(
-                                        name = nameText.trim().ifBlank { "自定义服务商" },
-                                        baseUrl = urlText.trim(),
-                                        apiKey = keyText.trim(),
-                                        models = models
-                                    )
-                                    val exists = providers.any { it.id == item.id }
-                                    val updated = if (exists) providers.map { if (it.id == item.id) item else it } else providers + item
-                                    config.saveProviders(updated)
-                                    onProvidersChanged(updated)
-                                    editing = null
-                                    status = "已保存服务商「${item.name}」"
-                                }
-                            ) { Text("保存") }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = { editing = null }) { Text("取消") }
-                        }
-                    )
+                    ProviderEditor(draft, isNew = providers.none { it.id == draft.id }, onClose = { editing = null }) { item ->
+                        val updated = if (providers.any { it.id == item.id })
+                            providers.map { if (it.id == item.id) item else it } else providers + item
+                        config.saveProviders(updated)
+                        onProvidersChanged(updated)
+                        editing = null
+                        status = "已保存服务商「${item.name}」"
+                    }
                 }
             }
 
@@ -366,7 +321,7 @@ fun ProfileScreen(
                                 Text(task.label, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                                 Text(task.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(
-                                    if (prov != null && route.model.isNotBlank()) "${prov.name} / ${route.model}" else "未单独指定（跟随默认）",
+                                    if (prov != null && prov.enabled && route.model in prov.models) "${prov.name} / ${route.model}" else "未单独指定（跟随默认）",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -398,10 +353,10 @@ fun ProfileScreen(
                                 if (providers.isEmpty()) {
                                     Text("请先在「多服务商管理」中添加服务商。", style = MaterialTheme.typography.bodySmall)
                                 }
-                                providers.forEach { p ->
+                                providers.filter { it.enabled }.forEach { p ->
                                     Text(p.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                     if (p.models.isEmpty()) {
-                                        Text("（请先获取或填写模型）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text("（请先在服务商编辑页勾选模型）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     } else {
                                         p.models.forEach { m ->
                                             TextButton(onClick = {
