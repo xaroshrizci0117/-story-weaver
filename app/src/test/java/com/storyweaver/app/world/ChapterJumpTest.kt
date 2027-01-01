@@ -40,4 +40,11 @@ class ChapterJumpTest {
         assertTrue(abrupt.contains("突然出现"))
         assertTrue(abrupt.contains("陌生人"))
     }
+
+    @Test fun autonomousAdvancePromptsWorldToMoveWithoutPlayer() {
+        val auto = continuationMessage("第一卷/第一章", "旧原文", "", autonomousAdvance = true)
+        assertTrue(auto.contains("世界自主演化"))
+        assertTrue(auto.contains("不要让角色停在原地等玩家开口"))
+        assertTrue(auto.contains("世界/多线视角"))
+    }
 }

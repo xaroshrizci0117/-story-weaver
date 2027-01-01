@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -169,7 +170,7 @@ fun ProfileScreen(
                     MenuGroupCard(
                         title = "阅读与个性化",
                         items = listOf(
-                            Triple("外观与阅读", "三套主题 · ${reading.fontSize}sp / ${reading.lineHeight}sp · 背景") { page = ProfilePage.APPEARANCE },
+                            Triple("外观与阅读", "三套主题 · ${reading.fontSize}sp · 背景透明度 ${(appearance.bgAlpha * 100).toInt()}%") { page = ProfilePage.APPEARANCE },
                             Triple("消息通知", if (proactive.enabled) "已开启 NPC 主动消息" else "已关闭 NPC 主动消息") { page = ProfilePage.NOTIFICATIONS }
                         )
                     )
@@ -423,13 +424,59 @@ fun ProfileScreen(
                             onAppearanceChanged(next)
                         })
                     }
-                    Text("背景透明度 ${(appearance.bgAlpha * 100).toInt()}%")
+                    val setBgAlpha: (Float) -> Unit = { raw ->
+                        val next = appearance.copy(bgAlpha = raw.coerceIn(0f, 1f))
+                        config.saveAppearance(next)
+                        onAppearanceChanged(next)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "背景透明度 ${(appearance.bgAlpha * 100).toInt()}%",
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            enabled = appearance.bgAlpha > 0.005f,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                            onClick = { setBgAlpha(appearance.bgAlpha - 0.05f) }
+                        ) { Text("-5%") }
+                        OutlinedButton(
+                            enabled = appearance.bgAlpha < 0.995f,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                            onClick = { setBgAlpha(appearance.bgAlpha + 0.05f) }
+                        ) { Text("+5%") }
+                    }
                     Slider(
                         value = appearance.bgAlpha,
-                        onValueChange = { onAppearanceChanged(appearance.copy(bgAlpha = it)) },
-                        onValueChangeFinished = { config.saveAppearance(appearance) },
-                        valueRange = 0f..0.8f
+                        onValueChange = { setBgAlpha(it) },
+                        valueRange = 0f..1f
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(0f to "0%", 0.2f to "20%", 0.5f to "50%", 0.8f to "80%", 1f to "100%").forEach { (v, label) ->
+                            val selected = kotlin.math.abs(appearance.bgAlpha - v) < 0.025f
+                            if (selected) {
+                                Button(
+                                    onClick = {},
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
+                                ) { Text(label, style = MaterialTheme.typography.labelMedium) }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { setBgAlpha(v) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
+                                ) { Text(label, style = MaterialTheme.typography.labelMedium) }
+                            }
+                        }
+                    }
                     Text("背景模糊度 ${appearance.bgBlur.toInt()} dp")
                     Slider(
                         value = appearance.bgBlur,
@@ -469,6 +516,24 @@ fun ProfileScreen(
                             checked = reading.showInnerThought,
                             onCheckedChange = {
                                 val next = reading.copy(showInnerThought = it)
+                                config.saveReading(next)
+                                onReadingChanged(next)
+                            }
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("活世界与群像呼吸生态协议")
+                            Text(
+                                "全局常驻 · 真实时空流动、独立NPC生态与张力调度",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = reading.livingWorldProtocol,
+                            onCheckedChange = {
+                                val next = reading.copy(livingWorldProtocol = it)
                                 config.saveReading(next)
                                 onReadingChanged(next)
                             }

@@ -57,9 +57,19 @@ fun isDisconnectedChapterJump(
     return kotlin.math.abs(targetIndex - currentIndex) > 1
 }
 
-fun continuationMessage(sourceChapter: String?, parentReply: String, action: String, unexpectedArrival: Boolean = false): String {
+fun continuationMessage(
+    sourceChapter: String?,
+    parentReply: String,
+    action: String,
+    unexpectedArrival: Boolean = false,
+    autonomousAdvance: Boolean = false
+): String {
     val recent = replyParagraphs(parentReply).takeLast(3)
-    if (recent.isEmpty()) return action.ifBlank { "继续剧情" }
+    if (recent.isEmpty()) {
+        return if (autonomousAdvance || action.isBlank()) {
+            "继续剧情（世界自主演化：角色按各自目标与原著脉络自行行动，不要等待玩家发言或围着玩家转；若玩家不在主线现场，可采用世界/多线视角推进剧情。）"
+        } else action
+    }
     // The clicked paragraph is always complete, even when it alone exceeds the history budget.
     var start = recent.lastIndex
     var length = recent.last().length
@@ -75,6 +85,9 @@ fun continuationMessage(sourceChapter: String?, parentReply: String, action: Str
         append("必须紧接【刚刚发生的原文】最后一句现场继续演绎角色反应与后续剧情；绝不要重复已写过的段落，绝不要跳回其他章节、开篇或之前的日期。世界设定仅作人物与背景参考，当前场景一律以上述原文为准。")
         if (unexpectedArrival) {
             append("【突兀登场】玩家是毫无征兆突然出现在此场景的陌生人，之前并未在场：本轮必须先写出旁白与在场角色对这个突然出现之人的错愕、惊讶、警惕或质询，不要把玩家当成熟人，不要直接称呼玩家昵称，也不要替玩家解释来历；只限本轮，之后可自然发展。")
+        }
+        if (autonomousAdvance || action.isBlank()) {
+            append("【世界自主演化】玩家此刻保持沉默、旁观或已脱离主线现场：不要让角色停在原地等玩家开口，也不要强行把焦点或话题拉回玩家。请让角色按自身目标、性格与原著因果自行行动、对话或离开；若玩家不在主线现场，请采用世界/多线视角并行推进另一边正在发生的剧情。")
         }
     }
 }

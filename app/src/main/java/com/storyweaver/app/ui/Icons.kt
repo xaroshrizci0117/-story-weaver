@@ -56,6 +56,19 @@ object WeaverIcons {
         }
     }
 
+    val Play: ImageVector by lazy {
+        icon("Play") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(7f, 5.5f); lineTo(19f, 12f); lineTo(7f, 18.5f); close()
+            }
+        }
+    }
+
     val Search: ImageVector by lazy {
         icon("Search") {
             path(

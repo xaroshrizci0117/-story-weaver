@@ -94,6 +94,36 @@ data class UsageRecord(
     val created: Long
 )
 
+@Entity(primaryKeys = ["worldId", "chapterKey"])
+data class TimelineDivergence(
+    val worldId: String,
+    val chapterKey: String,
+    val chapterIndex: Int,
+    val summary: String,
+    val revision: Long,
+    val updatedAt: Long
+)
+
+@Entity(primaryKeys = ["worldId", "chapterKey"])
+data class RewrittenChapter(
+    val worldId: String,
+    val chapterKey: String,
+    val chapterIndex: Int,
+    val rewrittenTitle: String,
+    val content: String,
+    val basedOnRevision: Long,
+    val updatedAt: Long
+)
+
+data class RewrittenChapterMeta(
+    val worldId: String,
+    val chapterKey: String,
+    val chapterIndex: Int,
+    val rewrittenTitle: String,
+    val basedOnRevision: Long,
+    val updatedAt: Long
+)
+
 // Keep each SQLite cursor row small even when a chapter occupies several MB.
 data class TurnPreview(@Embedded val turn: Turn, val replyBytes: Int)
 
@@ -189,6 +219,73 @@ interface Store {
     @Query("DELETE FROM FriendMessage WHERE worldId = :worldId")
     suspend fun deleteFriendMessagesByWorld(worldId: String)
 
+    // Worldline divergences & rewritten chapters (original source files remain intact on disk)
+    @Query("SELECT * FROM TimelineDivergence WHERE worldId = :world ORDER BY chapterIndex ASC")
+    fun observeDivergences(world: String): Flow<List<TimelineDivergence>>
+
+    @Query("SELECT * FROM TimelineDivergence WHERE worldId = :world AND chapterIndex < :chapterIndex ORDER BY chapterIndex ASC")
+    suspend fun upstreamDivergences(world: String, chapterIndex: Int): List<TimelineDivergence>
+
+    @Query("SELECT * FROM TimelineDivergence WHERE worldId = :world AND chapterIndex <= :chapterIndex ORDER BY chapterIndex ASC")
+    suspend fun activeDivergencesUpTo(world: String, chapterIndex: Int): List<TimelineDivergence>
+
+    @Query("SELECT * FROM TimelineDivergence WHERE worldId = :world AND chapterKey = :chapterKey")
+    suspend fun divergenceForChapter(world: String, chapterKey: String): TimelineDivergence?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDivergence(divergence: TimelineDivergence)
+
+    @Query("DELETE FROM TimelineDivergence WHERE worldId = :world AND chapterIndex > :chapterIndex")
+    suspend fun deleteDivergencesAfter(world: String, chapterIndex: Int)
+
+    @Query("DELETE FROM TimelineDivergence WHERE worldId = :world")
+    suspend fun deleteDivergencesByWorld(world: String)
+
+    @Query("""SELECT worldId, chapterKey, chapterIndex, rewrittenTitle, basedOnRevision, updatedAt
+              FROM RewrittenChapter WHERE worldId = :world ORDER BY chapterIndex ASC""")
+    fun observeRewrittenChapterMeta(world: String): Flow<List<RewrittenChapterMeta>>
+
+    @Query("SELECT * FROM RewrittenChapter WHERE worldId = :world AND chapterKey = :chapterKey")
+    suspend fun rewrittenChapter(world: String, chapterKey: String): RewrittenChapter?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRewrittenChapter(chapter: RewrittenChapter)
+
+    @Query("DELETE FROM RewrittenChapter WHERE worldId = :world AND chapterIndex > :chapterIndex")
+    suspend fun deleteRewrittenChaptersAfter(world: String, chapterIndex: Int)
+
+    @Query("DELETE FROM RewrittenChapter WHERE worldId = :world")
+    suspend fun deleteRewrittenChaptersByWorld(world: String)
+
+    @Transaction
+    suspend fun recordDivergence(
+        worldId: String,
+        chapterKey: String,
+        chapterIndex: Int,
+        summary: String,
+        revision: Long = System.currentTimeMillis()
+    ) {
+        upsertDivergence(
+            TimelineDivergence(
+                worldId = worldId,
+                chapterKey = chapterKey,
+                chapterIndex = chapterIndex,
+                summary = summary,
+                revision = revision,
+                updatedAt = revision
+            )
+        )
+        // Re-intervening at an earlier chapter supersedes later interventions and cached rewrites.
+        deleteDivergencesAfter(worldId, chapterIndex)
+        deleteRewrittenChaptersAfter(worldId, chapterIndex)
+    }
+
+    @Transaction
+    suspend fun resetWorldlineToCanon(worldId: String) {
+        deleteRewrittenChaptersByWorld(worldId)
+        deleteDivergencesByWorld(worldId)
+    }
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun addCharacters(characters: List<Character>)
 
@@ -229,6 +326,8 @@ interface Store {
 
     @Transaction
     suspend fun deleteWorldCascade(worldId: String) {
+        deleteRewrittenChaptersByWorld(worldId)
+        deleteDivergencesByWorld(worldId)
         deleteFriendMessagesByWorld(worldId)
         deleteSnapshotsByWorld(worldId)
         deleteHeadByWorld(worldId)
@@ -297,9 +396,11 @@ interface Store {
         Head::class,
         StateSnapshot::class,
         FriendMessage::class,
-        UsageRecord::class
+        UsageRecord::class,
+        TimelineDivergence::class,
+        RewrittenChapter::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class WeaverDb : RoomDatabase() {
@@ -360,7 +461,33 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
     }
 }
 
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `TimelineDivergence` (" +
+                "`worldId` TEXT NOT NULL, " +
+                "`chapterKey` TEXT NOT NULL, " +
+                "`chapterIndex` INTEGER NOT NULL, " +
+                "`summary` TEXT NOT NULL, " +
+                "`revision` INTEGER NOT NULL, " +
+                "`updatedAt` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`worldId`, `chapterKey`))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `RewrittenChapter` (" +
+                "`worldId` TEXT NOT NULL, " +
+                "`chapterKey` TEXT NOT NULL, " +
+                "`chapterIndex` INTEGER NOT NULL, " +
+                "`rewrittenTitle` TEXT NOT NULL, " +
+                "`content` TEXT NOT NULL, " +
+                "`basedOnRevision` INTEGER NOT NULL, " +
+                "`updatedAt` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`worldId`, `chapterKey`))"
+        )
+    }
+}
+
 fun openWeaverDb(context: Context): WeaverDb =
     Room.databaseBuilder(context.applicationContext, WeaverDb::class.java, "weaver.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
         .build()

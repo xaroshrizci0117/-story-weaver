@@ -68,6 +68,7 @@ import com.storyweaver.app.data.Character
 import com.storyweaver.app.data.FriendMessage
 import com.storyweaver.app.data.ReadingSettings
 import com.storyweaver.app.data.ResolvedEndpoint
+import com.storyweaver.app.data.RewrittenChapter
 import com.storyweaver.app.data.StateSnapshot
 import com.storyweaver.app.data.Store
 import com.storyweaver.app.data.TaskType
@@ -79,19 +80,30 @@ import com.storyweaver.app.network.UsageMetrics
 import com.storyweaver.app.network.WeaverApi
 import com.storyweaver.app.network.recordUsage
 import com.storyweaver.app.network.stripJsonFence
+import com.storyweaver.app.world.ChapterTimelineState
+import com.storyweaver.app.world.LIVING_WORLD_PROTOCOL
+import com.storyweaver.app.world.buildChapterRewriteMessages
+import com.storyweaver.app.world.chapterIndexOf
+import com.storyweaver.app.world.chapterKey
 import com.storyweaver.app.world.continuationMessage
 import com.storyweaver.app.world.cutReplyAt
+import com.storyweaver.app.world.formatDivergenceContext
 import com.storyweaver.app.world.isDisconnectedChapterJump
 import com.storyweaver.app.world.matchSpeaker
+import com.storyweaver.app.world.parseRewrittenChapterOutput
 import com.storyweaver.app.world.readChapterParagraphs
 import com.storyweaver.app.world.replyParagraphs
+import com.storyweaver.app.world.resolveChapterTimelineState
+import com.storyweaver.app.world.splitChapterForRewrite
 import com.storyweaver.app.world.BackgroundIndex
 import com.storyweaver.app.world.loadBackgroundIndex
 import com.storyweaver.app.world.SourceChapter
 import com.storyweaver.app.world.loadChapterIndex
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
@@ -126,6 +138,9 @@ fun StoryScreen(
     val turns by remember(world.id) { store.turns(world.id) }.collectAsState(initial = emptyList())
     val head by remember(world.id) { store.observeHead(world.id) }.collectAsState(initial = null)
     val allFriendMsgs by remember(world.id) { store.observeFriendMessages(world.id) }.collectAsState(initial = emptyList())
+    val divergences by remember(world.id) { store.observeDivergences(world.id) }.collectAsState(initial = emptyList())
+    val rewrittenMetas by remember(world.id) { store.observeRewrittenChapterMeta(world.id) }.collectAsState(initial = emptyList())
+    val rewrittenByKey = remember(rewrittenMetas) { rewrittenMetas.associateBy { it.chapterKey } }
 
     val path = remember(turns, head?.turnId) {
         branchPath(turns, head?.turnId, { it.id }, { it.parent })
@@ -139,7 +154,11 @@ fun StoryScreen(
     var busy by remember { mutableStateOf(false) }
     var generation by remember { mutableStateOf<Job?>(null) }
     var preview by remember { mutableStateOf("") }
+    var pendingPlayerAction by remember(world.id) { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
+    var rewriteNotice by remember(world.id) { mutableStateOf("") }
+    var autoEvolveRemaining by remember(world.id) { mutableStateOf(0) }
+    var resetCanonConfirm by remember(world.id) { mutableStateOf(false) }
 
     var chapterOpen by remember(world.id) { mutableStateOf(false) }
     var chapterQuery by remember(world.id) { mutableStateOf("") }
@@ -163,24 +182,25 @@ fun StoryScreen(
 
     var proactiveBanner by remember(world.id) { mutableStateOf<Pair<Character, FriendMessage>?>(null) }
 
-    fun triggerTurnGeneration(
-        parentId: String?, playerAction: String, clearInputOnSuccess: Boolean,
-        committedParent: Turn? = null
-    ) {
-        val ep = storyEndpoint
-        if (ep == null) {
-            status = "请先在「我」中配置至少一个可用服务商与模型"
-            return
-        }
-        val stateEp = stateEndpoint ?: ep
-        busy = true
+    suspend fun executeSingleTurn(
+        ep: ResolvedEndpoint,
+        stateEp: ResolvedEndpoint,
+        parentId: String?,
+        playerAction: String,
+        clearInputOnSuccess: Boolean,
+        committedParent: Turn? = null,
+        autonomousAdvance: Boolean = false
+    ): Turn {
         preview = ""
-        status = ""
-        generation = scope.launch {
-            try {
-                check(store.head(world.id)?.turnId == parentId) { "剧情分支已改变，请重新发送" }
-                val previous = parentId?.let { store.snapshot(world.id, it) }
-                val abruptArrival = previous?.arrival == ARRIVAL_OUT_OF_NOWHERE
+        check(store.head(world.id)?.turnId == parentId) { "剧情分支已改变，请重新发送" }
+        val previous = parentId?.let { store.snapshot(world.id, it) }
+        val isAutonomous = autonomousAdvance || playerAction.isBlank()
+        val abruptArrival = previous?.arrival == ARRIVAL_OUT_OF_NOWHERE && !isAutonomous
+                val currentChapterKey = previous?.sourceChapter
+                val currentChapterIdx = chapterIndexOf(currentChapterKey, chapters)
+                val activeDivergences = if (currentChapterIdx >= 0) {
+                    store.activeDivergencesUpTo(world.id, currentChapterIdx)
+                } else emptyList()
                 val parent = parentId?.let { id ->
                     committedParent?.takeIf { it.id == id } ?: turns.firstOrNull { it.id == id }
                         ?: requireNotNull(store.turns(world.id).first().firstOrNull { it.id == id })
@@ -206,16 +226,25 @@ fun StoryScreen(
                     else -> "自动贴合原著的叙事语气与节奏。"
                 }
                 val systemContent = buildString {
+                    if (reading.livingWorldProtocol) {
+                        appendLine(LIVING_WORLD_PROTOCOL)
+                    }
                     if (abruptArrival) {
                         appendLine("玩家资料中的昵称仅供系统识别，在场角色此时并不知晓，除非玩家在本次行动中自报姓名。")
                     } else {
                         appendLine(player.addressInstruction())
                     }
                     appendLine("你是小说世界旁白与NPC。保持人物设定与因果，绝不替玩家行动或决定台词。")
+                    appendLine("【世界自主运转法则】这个世界不围绕玩家转：每个角色都有独立的目标、日程、情绪与正在推进的事件。绝不要让角色停在原地傻等玩家发言或刻意把注意力围着玩家打转；即使玩家沉默、旁观、走开或脱离当前主线，角色也会自行行动、推进对话或离开现场。采用世界/多线视角：当玩家脱离主线现场时，可自然切镜或并行推进原著角色另一边正在发生的剧情。")
                     appendLine("无论原著角色还是新增原创角色，发言必须单独一行，使用「角色姓名：动作与台词」格式。台词放进引号内，动作神态放在引号外。纯旁白另起一行，不要加角色名或冒号。")
                     previous?.sourceChapter?.let { source ->
                         appendLine("【当前所在原著章节】《${source.substringAfter('/')}》")
                         appendLine("卷章：$source。严格承接最后一段之后的时间、地点和在场人物。严禁跳回其他章节或之前的日期。")
+                    }
+                    if (activeDivergences.isNotEmpty()) {
+                        appendLine("【当前世界线已发生的变动（必须严格遵守，同时总体贴合原著主线）】")
+                        appendLine(formatDivergenceContext(activeDivergences))
+                        appendLine("后续剧情必须承接上述改动带来的因果，同时尽量贴合原著人物性格与大方向，不要脱离原著太远。")
                     }
                     if (abruptArrival) {
                         appendLine("【本轮特殊情况：玩家凭空出现】")
@@ -241,7 +270,7 @@ fun StoryScreen(
                     msgs.put(JSONObject().put("role", "assistant").put("content", t.reply))
                 }
                 val finalAction = withContext(Dispatchers.Default) {
-                    continuationMessage(previous?.sourceChapter, parent?.reply.orEmpty(), playerAction, abruptArrival)
+                    continuationMessage(previous?.sourceChapter, parent?.reply.orEmpty(), playerAction, abruptArrival, isAutonomous)
                 }
                 msgs.put(JSONObject().put("role", "user").put("content", finalAction))
 
@@ -262,27 +291,32 @@ fun StoryScreen(
                 recordUsage(store, ep, TaskType.STORY, streamRes.usage, true)
                 coroutineContext.ensureActive()
 
+                val existingDivergence = if (currentChapterKey != null && currentChapterIdx >= 0) {
+                    store.divergenceForChapter(world.id, currentChapterKey)?.summary.orEmpty()
+                } else ""
+                val trackDivergence = currentChapterKey != null && currentChapterIdx >= 0
+                val stateSystemPrompt = buildString {
+                    append("提取本轮结束时的完整状态，返回纯JSON对象，包含 player、npc、world 三个对象")
+                    if (trackDivergence) append("以及字符串字段 divergence")
+                    append("。保留已有事实，只有剧情明确改变才更新，不编造未知属性。")
+                    append("npc以角色姓名为键，只有明确互相同意添加好友或交换联系方式时才设置 friend=true，普通相遇不是好友。")
+                    if (trackDivergence) {
+                        append("divergence 字段请用150字以内的简明中文，累计总结玩家在当前章节《${currentChapterKey!!.substringAfter('/')}》中对原著剧情造成的实质变动（如改变人物生死/关系/立场、拿走或破坏关键物品、提前透露关键情报、阻止或改写关键事件等），并合并已有变动 existingDivergence；若本轮未产生新的实质变动，则原样保留 existingDivergence（原本为空则输出空字符串）。")
+                    }
+                }
+                val statePayload = JSONObject()
+                    .put("previousPlayer", runCatching { JSONObject(previous?.playerJson ?: "{}") }.getOrDefault(JSONObject()))
+                    .put("previousNpc", runCatching { JSONObject(previous?.npcJson ?: "{}") }.getOrDefault(JSONObject()))
+                    .put("previousWorld", runCatching { JSONObject(previous?.worldJson ?: "{}") }.getOrDefault(JSONObject()))
+                    .put("action", playerAction)
+                    .put("reply", streamRes.content)
+                if (trackDivergence) {
+                    statePayload.put("sourceChapter", currentChapterKey)
+                    statePayload.put("existingDivergence", existingDivergence)
+                }
                 val statePrompt = JSONArray()
-                    .put(
-                        JSONObject().put("role", "system").put(
-                            "content",
-                            "提取本轮结束时的完整状态，返回纯JSON对象，包含 player、npc、world 三个对象。" +
-                                "保留已有事实，只有剧情明确改变才更新，不编造未知属性。" +
-                                "npc以角色姓名为键，只有明确互相同意添加好友或交换联系方式时才设置 friend=true，普通相遇不是好友。"
-                        )
-                    )
-                    .put(
-                        JSONObject().put("role", "user").put(
-                            "content",
-                            JSONObject()
-                                .put("previousPlayer", runCatching { JSONObject(previous?.playerJson ?: "{}") }.getOrDefault(JSONObject()))
-                                .put("previousNpc", runCatching { JSONObject(previous?.npcJson ?: "{}") }.getOrDefault(JSONObject()))
-                                .put("previousWorld", runCatching { JSONObject(previous?.worldJson ?: "{}") }.getOrDefault(JSONObject()))
-                                .put("action", playerAction)
-                                .put("reply", streamRes.content)
-                                .toString()
-                        )
-                    )
+                    .put(JSONObject().put("role", "system").put("content", stateSystemPrompt))
+                    .put(JSONObject().put("role", "user").put("content", statePayload.toString()))
 
                 val stateRes = runCatching {
                     val r = WeaverApi(stateEp.provider).chat(stateEp.model, statePrompt, temperature = 0.2)
@@ -317,6 +351,14 @@ fun StoryScreen(
                         sourceChapter = previous?.sourceChapter
                     )
                 )
+                if (trackDivergence) {
+                    val nextDivergence = stateRes.optString("divergence", "").trim()
+                    if (nextDivergence.isNotBlank() && nextDivergence != existingDivergence) {
+                        store.recordDivergence(world.id, currentChapterKey!!, currentChapterIdx, nextDivergence)
+                    }
+                }
+                pendingPlayerAction = ""
+                preview = ""
                 if (clearInputOnSuccess && input == playerAction) {
                     input = ""
                 }
@@ -337,14 +379,102 @@ fun StoryScreen(
                 if (proactive != null) {
                     proactiveBanner = proactive
                 }
+        return turn
+    }
+
+    fun triggerTurnGeneration(
+        parentId: String?, playerAction: String, clearInputOnSuccess: Boolean,
+        committedParent: Turn? = null, autonomousAdvance: Boolean = false
+    ) {
+        val ep = storyEndpoint
+        if (ep == null) {
+            status = "请先在「我」中配置至少一个可用服务商与模型"
+            return
+        }
+        val stateEp = stateEndpoint ?: ep
+        val trimmedAction = playerAction.trim()
+        if (clearInputOnSuccess) {
+            input = ""
+        }
+        pendingPlayerAction = trimmedAction
+        busy = true
+        preview = ""
+        status = ""
+        rewriteNotice = ""
+        autoEvolveRemaining = 0
+        generation = scope.launch {
+            try {
+                executeSingleTurn(
+                    ep = ep,
+                    stateEp = stateEp,
+                    parentId = parentId,
+                    playerAction = trimmedAction,
+                    clearInputOnSuccess = false,
+                    committedParent = committedParent,
+                    autonomousAdvance = autonomousAdvance
+                )
             } catch (e: CancellationException) {
                 status = "已停止生成"
+            } catch (e: Exception) {
+                recordUsage(store, ep, TaskType.STORY, UsageMetrics(), false, e.message ?: "请求失败")
+                status = e.message ?: "请求失败"
+                if (clearInputOnSuccess && input.isBlank() && trimmedAction.isNotBlank()) {
+                    input = trimmedAction
+                }
+            } finally {
+                busy = false
+                preview = ""
+                pendingPlayerAction = ""
+                rewriteNotice = ""
+                autoEvolveRemaining = 0
+                generation = null
+            }
+        }
+    }
+
+    fun startAutoEvolve(rounds: Int = 3) {
+        if (busy) return
+        val ep = storyEndpoint
+        if (ep == null) {
+            status = "请先在「我」中配置至少一个可用服务商与模型"
+            return
+        }
+        val stateEp = stateEndpoint ?: ep
+        busy = true
+        preview = ""
+        status = ""
+        autoEvolveRemaining = rounds
+        generation = scope.launch {
+            try {
+                var currentHeadId = head?.turnId
+                var committed: Turn? = null
+                for (step in 1..rounds) {
+                    coroutineContext.ensureActive()
+                    autoEvolveRemaining = rounds - step + 1
+                    rewriteNotice = "世界自主演化中（第 $step/$rounds 轮，随时可点停止或插话）…"
+                    val nextTurn = executeSingleTurn(
+                        ep = ep,
+                        stateEp = stateEp,
+                        parentId = currentHeadId,
+                        playerAction = "",
+                        clearInputOnSuccess = false,
+                        committedParent = committed,
+                        autonomousAdvance = true
+                    )
+                    currentHeadId = nextTurn.id
+                    committed = nextTurn
+                    if (step < rounds) delay(600)
+                }
+            } catch (e: CancellationException) {
+                status = "已停止自动演化"
             } catch (e: Exception) {
                 recordUsage(store, ep, TaskType.STORY, UsageMetrics(), false, e.message ?: "请求失败")
                 status = e.message ?: "请求失败"
             } finally {
                 busy = false
                 preview = ""
+                rewriteNotice = ""
+                autoEvolveRemaining = 0
                 generation = null
             }
         }
@@ -385,27 +515,114 @@ fun StoryScreen(
     fun openChapter(chapter: SourceChapter) {
         if (busy) return
         val expectedHead = head?.turnId
+        val key = chapterKey(chapter)
+        val idx = chapters.indexOfFirst { it.volume == chapter.volume && it.title == chapter.title }
         busy = true
         status = ""
+        rewriteNotice = ""
+        preview = ""
         chapterOpen = false
-        scope.launch {
+        generation = scope.launch {
             try {
-                val reply = withContext(Dispatchers.IO) { readChapterParagraphs(chapter.file).joinToString("\n") }
                 val previous = expectedHead?.let { store.snapshot(world.id, it) }
                 val disconnected = isDisconnectedChapterJump(
                     previous?.sourceChapter, chapter.volume, chapter.title, chapters
                 )
+                val upstream = if (idx >= 0) store.upstreamDivergences(world.id, idx) else emptyList()
+                val reply = if (upstream.isEmpty()) {
+                    withContext(Dispatchers.IO) { readChapterParagraphs(chapter.file).joinToString("\n") }
+                } else {
+                    val latestRev = upstream.maxOf { it.revision }
+                    val cached = store.rewrittenChapter(world.id, key)
+                        ?.takeIf { it.basedOnRevision >= latestRev }
+                    if (cached != null) {
+                        cached.content
+                    } else {
+                        val ep = storyEndpoint
+                            ?: error("该章节受过往介入影响需要改写，请先在「我」中配置主线模型")
+                        val originalParagraphs = withContext(Dispatchers.IO) { readChapterParagraphs(chapter.file) }
+                        val chunks = withContext(Dispatchers.Default) { splitChapterForRewrite(originalParagraphs) }
+                        val currentCast = store.characters(world.id).first()
+                        val styleHint = when (reading.narrativeStyle) {
+                            "light" -> "使用轻快有画面感的日系轻小说文风。"
+                            "formal" -> "使用克制凝练的正式小说叙事文风。"
+                            else -> "自动贴合原著的叙事语气与节奏。"
+                        }
+                        var finalTitle = chapter.title
+                        val combinedBody = StringBuilder()
+                        var prevTail = ""
+                        chunks.forEachIndexed { chunkIdx, chunkParagraphs ->
+                            coroutineContext.ensureActive()
+                            rewriteNotice = if (chunks.size > 1) {
+                                "正在根据世界线变动改写《${chapter.title}》（${chunkIdx + 1}/${chunks.size}）…"
+                            } else {
+                                "正在根据世界线变动改写《${chapter.title}》…"
+                            }
+                            if (chunkIdx > 0 && preview.isNotEmpty()) preview += "\n"
+                            val rewriteMsgs = buildChapterRewriteMessages(
+                                worldName = world.name,
+                                worldSetting = world.setting,
+                                cast = currentCast,
+                                chapter = chapter,
+                                originalChunkText = chunkParagraphs.joinToString("\n"),
+                                upstreamDivergences = upstream,
+                                styleHint = styleHint,
+                                chunkIndex = chunkIdx,
+                                totalChunks = chunks.size,
+                                previousRewrittenTail = prevTail,
+                                livingWorldProtocol = reading.livingWorldProtocol
+                            )
+                            val res = WeaverApi(ep.provider).stream(ep.model, rewriteMsgs, temperature = 0.7) { delta ->
+                                preview += delta
+                            }
+                            recordUsage(store, ep, TaskType.STORY, res.usage, true)
+                            coroutineContext.ensureActive()
+                            val chunkBody = if (chunkIdx == 0) {
+                                val (parsedTitle, parsedBody) = parseRewrittenChapterOutput(res.content, chapter.title)
+                                finalTitle = parsedTitle
+                                parsedBody
+                            } else {
+                                val (_, parsedBody) = parseRewrittenChapterOutput(res.content, chapter.title)
+                                parsedBody
+                            }
+                            if (combinedBody.isNotEmpty()) combinedBody.append("\n")
+                            combinedBody.append(chunkBody)
+                            prevTail = replyParagraphs(chunkBody).takeLast(3).joinToString("\n")
+                        }
+                        val rewrittenText = combinedBody.toString()
+                        store.upsertRewrittenChapter(
+                            RewrittenChapter(
+                                worldId = world.id,
+                                chapterKey = key,
+                                chapterIndex = idx,
+                                rewrittenTitle = finalTitle,
+                                content = rewrittenText,
+                                basedOnRevision = latestRev,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                        )
+                        rewrittenText
+                    }
+                }
+                val worldJson = if (upstream.isEmpty()) "{}" else {
+                    JSONObject().put("worldlineChanges", formatDivergenceContext(upstream)).toString()
+                }
                 val root = Turn(UUID.randomUUID().toString(), world.id, null, "", reply, System.currentTimeMillis())
                 store.jumpToSource(expectedHead, root, StateSnapshot(world.id, root.id,
-                    previous?.playerJson ?: "{}", "{}", "{}", "${chapter.volume}/${chapter.title}",
+                    previous?.playerJson ?: "{}", "{}", worldJson, key,
                     arrival = if (disconnected) ARRIVAL_OUT_OF_NOWHERE else null))
                 scrollTarget = root.id to 0
                 searchOpen = false
                 onlyMarked = false
+            } catch (e: CancellationException) {
+                status = "已取消章节改写"
             } catch (e: Exception) {
                 status = e.message ?: "章节读取失败"
             } finally {
                 busy = false
+                preview = ""
+                rewriteNotice = ""
+                generation = null
             }
         }
     }
@@ -501,8 +718,17 @@ fun StoryScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val displayChapterTitle = sourceChapter?.let { key ->
+                                val idx = chapterIndexOf(key, chapters)
+                                val meta = rewrittenByKey[key]
+                                if (meta != null && resolveChapterTimelineState(idx, divergences, meta) == ChapterTimelineState.REWRITTEN) {
+                                    meta.rewrittenTitle
+                                } else {
+                                    key.substringAfter('/')
+                                }
+                            }
                             Text(
-                                (sourceChapter?.let { "《${it.substringAfter('/')}》 · " } ?: "") +
+                                (displayChapterTitle?.let { "《$it》 · " } ?: "") +
                                     "节点 ${path.size}/${turns.size}",
                                 maxLines = 1,
                                 softWrap = false,
@@ -620,15 +846,22 @@ fun StoryScreen(
 
             // Story Messages List
             var lastDisplayedHead by remember(world.id) { mutableStateOf<String?>(null) }
-            LaunchedEffect(world.id, head?.turnId, groups, scrollTarget, preview, onlyMarked, searchOpen, scrubbing) {
+            LaunchedEffect(world.id, head?.turnId, groups, scrollTarget, preview, pendingPlayerAction, onlyMarked, searchOpen, scrubbing) {
                 val current = head?.turnId
-                if (scrubbing || onlyMarked || searchOpen || current == null || groups.lastOrNull()?.first?.id != current) return@LaunchedEffect
+                if (scrubbing || onlyMarked || searchOpen) return@LaunchedEffect
+                val hasLiveTail = preview.isNotEmpty() || pendingPlayerAction.isNotBlank()
+                val extra = (if (pendingPlayerAction.isNotBlank()) 1 else 0) + (if (preview.isNotEmpty()) 1 else 0)
+                if (current == null) {
+                    if (extra > 0) listState.scrollToItem(extra - 1)
+                    return@LaunchedEffect
+                }
+                if (groups.lastOrNull()?.first?.id != current) return@LaunchedEffect
                 val target = scrollTarget
                 // Room emits the head and the turn list independently.
                 if (target != null && groups.none { it.first.id == target.first }) return@LaunchedEffect
-                if (target == null && lastDisplayedHead == current && preview.isEmpty()) return@LaunchedEffect
+                if (target == null && lastDisplayedHead == current && !hasLiveTail) return@LaunchedEffect
                 when {
-                    target == null && preview.isNotEmpty() -> listState.scrollToItem(totalRows)
+                    target == null && hasLiveTail -> listState.scrollToItem((totalRows + extra - 1).coerceAtLeast(0))
                     target != null -> {
                         val group = groups.indexOfFirst { it.first.id == target.first }
                         if (group >= 0) {
@@ -653,7 +886,7 @@ fun StoryScreen(
                     contentPadding = PaddingValues(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    if (visible.isEmpty() && preview.isEmpty()) {
+                    if (visible.isEmpty() && preview.isEmpty() && pendingPlayerAction.isBlank()) {
                         item {
                             Card(
                                 modifier = Modifier.fillMaxWidth(),
@@ -666,7 +899,7 @@ fun StoryScreen(
                                 ) {
                                     Text("故事即将开始", style = MaterialTheme.typography.titleMedium)
                                     Text(
-                                        "你可以直接输入行动开场、点击下方「继续」，或打开右上角「原著章节」穿梭到指定章节。",
+                                        "你可以直接输入行动开场、点击下方「推进」让剧情自行展开，或打开右上角「原著章节」穿梭到指定章节。",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -756,6 +989,13 @@ fun StoryScreen(
                         }
                     }
 
+                    // Pending player action shown immediately upon sending
+                    if (pendingPlayerAction.isNotBlank()) {
+                        item(key = "pending-player") {
+                            PlayerMessage(player, pendingPlayerAction, palette, onPlayerProfile, Modifier.padding(end = 16.dp))
+                        }
+                    }
+
                     // Live streaming preview
                     if (preview.isNotEmpty()) {
                         item(key = "stream-preview") {
@@ -782,6 +1022,14 @@ fun StoryScreen(
                 ParagraphScrubber(listState, totalRows, Modifier.align(Alignment.CenterEnd)) { scrubbing = it }
             }
 
+            if (rewriteNotice.isNotBlank()) {
+                Text(
+                    rewriteNotice,
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+            }
             if (status.isNotBlank()) {
                 Text(
                     status,
@@ -800,28 +1048,64 @@ fun StoryScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     OutlinedTextField(
                         value = input,
                         onValueChange = { input = it },
-                        placeholder = { Text("写下行动或对白，留空点发送继续剧情…") },
+                        placeholder = { Text("输入你的行动或对白…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         shape = RoundedCornerShape(26.dp),
                         maxLines = 5,
                         modifier = Modifier.weight(1f)
                     )
                     Button(
-                        enabled = generation != null || (!busy && scrollTarget == null && storyEndpoint != null),
+                        enabled = generation == null && !busy && scrollTarget == null && storyEndpoint != null,
+                        shape = RoundedCornerShape(20.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        ),
+                        modifier = Modifier.height(40.dp),
+                        onClick = {
+                            triggerTurnGeneration(
+                                parentId = head?.turnId,
+                                playerAction = "",
+                                clearInputOnSuccess = false,
+                                autonomousAdvance = true
+                            )
+                        }
+                    ) {
+                        Text("推进", style = MaterialTheme.typography.labelLarge, softWrap = false)
+                    }
+                    IconButton(
+                        enabled = generation == null && !busy && scrollTarget == null && storyEndpoint != null,
+                        modifier = Modifier.size(38.dp),
+                        onClick = { startAutoEvolve(rounds = 3) }
+                    ) {
+                        Icon(
+                            WeaverIcons.Play,
+                            contentDescription = "自动演化世界",
+                            tint = if (generation == null && !busy && storyEndpoint != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Button(
+                        enabled = generation != null || (!busy && scrollTarget == null && storyEndpoint != null && input.isNotBlank()),
                         shape = CircleShape,
                         contentPadding = PaddingValues(0.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                        modifier = Modifier.size(44.dp),
+                        modifier = Modifier.size(42.dp),
                         onClick = {
                             if (generation != null) {
                                 generation?.cancel()
-                            } else {
+                            } else if (input.isNotBlank()) {
                                 triggerTurnGeneration(head?.turnId, input, clearInputOnSuccess = true)
                             }
                         }
@@ -837,15 +1121,23 @@ fun StoryScreen(
         }
     }
 
-    // 原著章节目录（按卷折叠）
+    // 章节目录（按卷折叠，支持世界线演进状态与原著底稿还原）
     if (chapterOpen) {
-        val filtered = chapters.filter {
-            it.title.contains(chapterQuery, true) || it.volume.contains(chapterQuery, true)
+        val indexByKey = remember(chapters) {
+            chapters.mapIndexed { idx, ch -> chapterKey(ch) to idx }.toMap()
+        }
+        val filtered = chapters.filter { ch ->
+            val key = chapterKey(ch)
+            val meta = rewrittenByKey[key]
+            ch.title.contains(chapterQuery, true) ||
+                ch.volume.contains(chapterQuery, true) ||
+                (meta?.rewrittenTitle?.contains(chapterQuery, true) == true)
         }
         val grouped = filtered.groupBy { it.volume }
+        val earliestDivergence = divergences.minByOrNull { it.chapterIndex }
         AlertDialog(
             onDismissRequest = { chapterOpen = false },
-            title = { Text("原著章节目录") },
+            title = { Text("章节目录") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -855,6 +1147,29 @@ fun StoryScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (earliestDivergence != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "世界线已变动（影响第 ${earliestDivergence.chapterIndex + 1} 章之后）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = { resetCanonConfirm = true }
+                                ) { Text("恢复原著") }
+                            }
+                        }
+                    }
                     if (grouped.isEmpty()) {
                         Text(
                             "世界包未提供可识别的章节索引",
@@ -890,6 +1205,15 @@ fun StoryScreen(
                             }
                             if (isExpanded) {
                                 items(list, key = { "${it.volume}/${it.title}/${it.file.name}" }) { chapter ->
+                                    val key = chapterKey(chapter)
+                                    val chIdx = indexByKey[key] ?: -1
+                                    val meta = rewrittenByKey[key]
+                                    val timelineState = resolveChapterTimelineState(chIdx, divergences, meta)
+                                    val shownTitle = if (timelineState == ChapterTimelineState.REWRITTEN && meta != null) {
+                                        meta.rewrittenTitle
+                                    } else {
+                                        chapter.title
+                                    }
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -897,15 +1221,31 @@ fun StoryScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(chapter.title, style = MaterialTheme.typography.bodyMedium)
-                                            if (!chapter.exists) {
-                                                Text("文件缺失", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                            Text(shownTitle, style = MaterialTheme.typography.bodyMedium)
+                                            when {
+                                                !chapter.exists -> Text(
+                                                    "文件缺失",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                                timelineState == ChapterTimelineState.REWRITTEN -> Text(
+                                                    if (shownTitle != chapter.title) "已改写 · 原：${chapter.title}" else "已按世界线改写",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                timelineState == ChapterTimelineState.AFFECTED -> Text(
+                                                    "受介入影响 · 穿梭时自动演进改写",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.tertiary
+                                                )
                                             }
                                         }
                                         TextButton(
                                             enabled = !busy && chapter.exists,
                                             onClick = { openChapter(chapter) }
-                                        ) { Text("穿梭") }
+                                        ) {
+                                            Text(if (timelineState == ChapterTimelineState.AFFECTED) "演进穿梭" else "穿梭")
+                                        }
                                     }
                                 }
                             }
@@ -915,6 +1255,31 @@ fun StoryScreen(
             },
             confirmButton = {
                 TextButton(onClick = { chapterOpen = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (resetCanonConfirm) {
+        AlertDialog(
+            onDismissRequest = { resetCanonConfirm = false },
+            title = { Text("恢复为原著底稿？") },
+            text = {
+                Text(
+                    "将清除本世界已记录的世界线变动和改写后的新章节，目录与后续穿梭会恢复为世界包原著底稿（已生成的对话历史分支仍会保留）。",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    resetCanonConfirm = false
+                    scope.launch {
+                        store.resetWorldlineToCanon(world.id)
+                        status = ""
+                    }
+                }) { Text("确认恢复") }
+            },
+            dismissButton = {
+                TextButton(onClick = { resetCanonConfirm = false }) { Text("取消") }
             }
         )
     }

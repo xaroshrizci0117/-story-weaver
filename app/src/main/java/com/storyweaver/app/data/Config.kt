@@ -57,7 +57,8 @@ data class ReadingSettings(
     val letterSpacing: Float = 0.5f,
     val showInnerThought: Boolean = true,
     val narrativeStyle: String = "auto", // auto | light | formal
-    val responseLength: String = "medium" // short | medium | long
+    val responseLength: String = "medium", // short | medium | long
+    val livingWorldProtocol: Boolean = true
 )
 
 data class AppearanceSettings(
@@ -297,7 +298,8 @@ class AppConfig(context: Context) {
         letterSpacing = prefs.getString("letter_spacing", "0.5")?.toFloatOrNull()?.coerceIn(0f, 2f) ?: 0.5f,
         showInnerThought = prefs.getBoolean("show_inner_thought", true),
         narrativeStyle = prefs.getString("narrative_style", "auto") ?: "auto",
-        responseLength = prefs.getString("response_length", "medium") ?: "medium"
+        responseLength = prefs.getString("response_length", "medium") ?: "medium",
+        livingWorldProtocol = prefs.getBoolean("living_world_protocol", true)
     )
 
     fun saveReading(s: ReadingSettings) {
@@ -308,6 +310,7 @@ class AppConfig(context: Context) {
             .putBoolean("show_inner_thought", s.showInnerThought)
             .putString("narrative_style", s.narrativeStyle)
             .putString("response_length", s.responseLength)
+            .putBoolean("living_world_protocol", s.livingWorldProtocol)
             .apply()
     }
 
@@ -315,7 +318,7 @@ class AppConfig(context: Context) {
     fun loadAppearance(): AppearanceSettings = AppearanceSettings(
         themeId = prefs.getInt("theme_id", 0).coerceIn(0, 2),
         globalBgPath = prefs.getString("global_bg_path", "").orEmpty(),
-        bgAlpha = prefs.getFloat("bg_alpha", 0.18f).coerceIn(0f, 0.85f),
+        bgAlpha = prefs.getFloat("bg_alpha", 0.18f).coerceIn(0f, 1f),
         bgBlur = prefs.getFloat("bg_blur", 12f).coerceIn(0f, 24f),
         autoStoryBackground = prefs.getBoolean("auto_story_background", true)
     )
