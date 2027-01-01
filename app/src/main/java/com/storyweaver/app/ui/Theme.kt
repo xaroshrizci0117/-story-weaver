@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -257,19 +258,42 @@ fun BackgroundLayer(
         }
         if (decoded != null) value = decoded
     }
+    val isDark = appearance.themeId == 2
+    val scrimBase = if (isDark) Color(0xFF0A0C12) else MaterialTheme.colorScheme.background
     Crossfade(targetState = bitmap, modifier = modifier.fillMaxSize(),
-        animationSpec = tween(280), label = "剧情背景") { frame ->
+        animationSpec = tween(450), label = "剧情背景") { frame ->
         if (frame == null) return@Crossfade
         val blurMod = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && appearance.bgBlur > 0f) {
             Modifier.blur(appearance.bgBlur.dp)
         } else {
             Modifier
         }
-        Image(
-            bitmap = frame,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize().alpha(appearance.bgAlpha).then(blurMod)
-        )
+        Box(modifier = Modifier.fillMaxSize()) {
+            val visibility = appearance.bgAlpha.coerceIn(0f, 1f)
+            if (visibility > 0.01f) {
+                Image(
+                    bitmap = frame,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().then(blurMod)
+                )
+                val veilAlpha = (1f - visibility).coerceIn(0f, 0.96f)
+                val topScrim = (veilAlpha + if (isDark) 0.22f else 0.14f).coerceAtMost(0.96f)
+                val midScrim = (veilAlpha + if (isDark) 0.06f else 0.03f).coerceAtMost(0.94f)
+                val botScrim = (veilAlpha + if (isDark) 0.26f else 0.16f).coerceAtMost(0.96f)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to scrimBase.copy(alpha = topScrim),
+                                0.35f to scrimBase.copy(alpha = midScrim),
+                                0.72f to scrimBase.copy(alpha = midScrim),
+                                1f to scrimBase.copy(alpha = botScrim)
+                            )
+                        )
+                )
+            }
+        }
     }
 }

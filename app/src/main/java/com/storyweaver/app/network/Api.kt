@@ -41,7 +41,7 @@ class WeaverApi(
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
-        .callTimeout(150, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
         .build()
 
     private fun buildRequest(path: String): Request.Builder {
@@ -102,10 +102,11 @@ class WeaverApi(
                 .post(payload.toString().toRequestBody("application/json".toMediaType()))
                 .build()
         )
-        val content = json.optJSONArray("choices")
+        val msgObj = json.optJSONArray("choices")
             ?.optJSONObject(0)
             ?.optJSONObject("message")
-            ?.optString("content")
+        val content = (if (msgObj == null || msgObj.isNull("content")) null else msgObj.optString("content"))
+            ?.takeIf { it.isNotBlank() }
             ?: error("模型未返回正文内容")
         val usageObj = json.optJSONObject("usage")
         val duration = System.currentTimeMillis() - started
@@ -157,6 +158,7 @@ class WeaverApi(
                         }
                         val source = r.body?.source() ?: error("空响应体")
                         var done = false
+                        var receivedContent = false
                         while (!source.exhausted()) {
                             val line = source.readUtf8Line() ?: break
                             if (!line.startsWith("data:")) continue
@@ -176,16 +178,23 @@ class WeaverApi(
                                 completionTokens = u.optInt("completion_tokens", completionTokens)
                             }
                             val choice = obj.optJSONArray("choices")?.optJSONObject(0) ?: continue
-                            val delta = choice.optJSONObject("delta")?.optString("content", "").orEmpty()
+                            val deltaObj = choice.optJSONObject("delta")
+                            val delta = if (deltaObj == null || deltaObj.isNull("content")) "" else deltaObj.optString("content", "")
                             if (delta.isNotEmpty()) {
+                                receivedContent = true
                                 events.trySend(delta)
                             }
-                            val finish = choice.optString("finish_reason", "")
-                            if (finish == "stop" || finish == "length" || finish == "content_filter") {
+                            val finish = if (choice.isNull("finish_reason")) "" else choice.optString("finish_reason", "")
+                            if (finish.equals("stop", ignoreCase = true) ||
+                                finish.equals("length", ignoreCase = true) ||
+                                finish.equals("max_tokens", ignoreCase = true) ||
+                                finish.equals("content_filter", ignoreCase = true) ||
+                                finish.equals("end_turn", ignoreCase = true)
+                            ) {
                                 done = true
                             }
                         }
-                        check(done) { "流式响应意外中断" }
+                        check(done || receivedContent) { "流式响应意外中断" }
                     }
                     events.close()
                 } catch (e: Exception) {

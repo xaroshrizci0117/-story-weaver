@@ -64,9 +64,10 @@ data class ReadingSettings(
 data class AppearanceSettings(
     val themeId: Int = 0, // 0 苹果极简 | 1 日系轻小说 | 2 沉浸电影
     val globalBgPath: String = "",
-    val bgAlpha: Float = 0.18f,
-    val bgBlur: Float = 12f,
-    val autoStoryBackground: Boolean = true
+    val bgAlpha: Float = 0.68f,
+    val bgBlur: Float = 0f,
+    val autoStoryBackground: Boolean = true,
+    val bubbleAlpha: Float = 0.78f
 )
 
 data class ProactiveSettings(
@@ -318,9 +319,10 @@ class AppConfig(context: Context) {
     fun loadAppearance(): AppearanceSettings = AppearanceSettings(
         themeId = prefs.getInt("theme_id", 0).coerceIn(0, 2),
         globalBgPath = prefs.getString("global_bg_path", "").orEmpty(),
-        bgAlpha = prefs.getFloat("bg_alpha", 0.18f).coerceIn(0f, 1f),
-        bgBlur = prefs.getFloat("bg_blur", 12f).coerceIn(0f, 24f),
-        autoStoryBackground = prefs.getBoolean("auto_story_background", true)
+        bgAlpha = prefs.getFloat("bg_alpha", 0.68f).coerceIn(0f, 1f),
+        bgBlur = prefs.getFloat("bg_blur", 0f).coerceIn(0f, 24f),
+        autoStoryBackground = prefs.getBoolean("auto_story_background", true),
+        bubbleAlpha = prefs.getFloat("bubble_alpha", 0.78f).coerceIn(0.35f, 1f)
     )
 
     fun saveAppearance(s: AppearanceSettings) {
@@ -330,6 +332,7 @@ class AppConfig(context: Context) {
             .putFloat("bg_alpha", s.bgAlpha)
             .putFloat("bg_blur", s.bgBlur)
             .putBoolean("auto_story_background", s.autoStoryBackground)
+            .putFloat("bubble_alpha", s.bubbleAlpha)
             .apply()
     }
 

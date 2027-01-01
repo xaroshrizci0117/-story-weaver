@@ -50,11 +50,71 @@ fun formatDivergenceContext(divergences: List<TimelineDivergence>): String =
         }
 
 /**
+ * Caps very long source chapters so rewriting stays fast and within model context/output limits.
+ * Preserves the opening, middle, and ending segments when a chapter exceeds [maxTotalChars].
+ */
+fun capChapterParagraphsForRewrite(
+    paragraphs: List<String>,
+    maxTotalChars: Int = 10500
+): List<String> {
+    if (paragraphs.isEmpty()) return emptyList()
+    val totalChars = paragraphs.sumOf { it.length + 1 }
+    if (totalChars <= maxTotalChars) return paragraphs
+
+    val budget = (maxTotalChars / 3).coerceAtLeast(1000)
+    val head = mutableListOf<String>()
+    var headLen = 0
+    var headEndIdx = 0
+    for (i in paragraphs.indices) {
+        val p = paragraphs[i]
+        if (head.isNotEmpty() && headLen + p.length + 1 > budget) break
+        head.add(p)
+        headLen += p.length + 1
+        headEndIdx = i + 1
+    }
+
+    val tail = mutableListOf<String>()
+    var tailLen = 0
+    var tailStartIdx = paragraphs.size
+    for (i in paragraphs.lastIndex downTo headEndIdx) {
+        val p = paragraphs[i]
+        if (tail.isNotEmpty() && tailLen + p.length + 1 > budget) break
+        tail.add(0, p)
+        tailLen += p.length + 1
+        tailStartIdx = i
+    }
+
+    val mid = mutableListOf<String>()
+    if (tailStartIdx > headEndIdx) {
+        val midCenter = (headEndIdx + tailStartIdx) / 2
+        var midLen = 0
+        for (i in midCenter until tailStartIdx) {
+            val p = paragraphs[i]
+            if (mid.isNotEmpty() && midLen + p.length + 1 > budget) break
+            mid.add(p)
+            midLen += p.length + 1
+        }
+    }
+
+    return buildList {
+        addAll(head)
+        if (mid.isNotEmpty()) {
+            add("（……原著中间部分过渡段落已压缩，请结合世界线变动自然衔接……）")
+            addAll(mid)
+        }
+        if (tail.isNotEmpty()) {
+            add("（……以下承接原著本章后半段与结尾……）")
+            addAll(tail)
+        }
+    }
+}
+
+/**
  * Splits chapter paragraphs into chunks within [maxChunkChars] without breaking paragraphs.
  */
 fun splitChapterForRewrite(
     paragraphs: List<String>,
-    maxChunkChars: Int = 8000
+    maxChunkChars: Int = 3500
 ): List<List<String>> {
     if (paragraphs.isEmpty()) return emptyList()
     val chunks = mutableListOf<List<String>>()
@@ -88,13 +148,13 @@ fun buildChapterRewriteMessages(
     previousRewrittenTail: String = "",
     livingWorldProtocol: Boolean = true
 ): JSONArray {
-    val personas = cast.joinToString("\n\n") { c -> "${c.name}\n${c.persona.take(300)}" }
+    val personas = cast.joinToString("\n\n") { c -> "${c.name}\n${c.persona.take(180)}" }
     val systemPrompt = buildString {
         appendLine("你是小说世界线演进编辑，负责根据玩家在前面章节中的介入，改写后续原著章节。")
         appendLine("【核心原则】")
         appendLine("1. 总体贴合原著：尽量保留原著的整体剧情框架、核心主线事件、场景顺序、人物核心性格与叙事氛围，不要脱离原著太远，不要无故魔改或删掉与玩家介入无关的原著内容。")
         appendLine("2. 严格落实因果变动：必须忠实体现【此前世界线变动】带来的蝴蝶效应（如角色生死、状态、立场、好感、已知情报、物品归属或关键事件的变化）。凡与既定变动冲突的原著情节与台词，必须自然改写为合乎新因果的发展。")
-        appendLine("3. 严禁擅自替玩家行动：若玩家未在本章亲自出场，只写世界与角色因玩家过往行为产生的连锁反应，不要凭空编造玩家在本章的新发言。")
+        appendLine("3. 严禁擅自替玩家行动：若玩家未在本章亲自出场，只写世界与角色因玩家过往行为产生的连锁反应，不要凭空编造玩家在本章的新发言。在保留关键事件、因果变动与核心对白的前提下，可适度精简未受影响的冗长过渡描写，避免篇幅过长。")
         appendLine("4. 格式要求：")
         if (chunkIndex == 0) {
             appendLine("   - 第一行必须单独输出「【章节标题】章节名」（如果剧情变动影响到了原标题含义，请顺势微调为贴合新剧情的章节名；否则沿用原标题）。")
@@ -109,10 +169,10 @@ fun buildChapterRewriteMessages(
         }
         appendLine(styleHint)
         if (worldSetting.isNotBlank()) {
-            appendLine("世界观摘要（《$worldName》）：\n${worldSetting.take(1500)}")
+            appendLine("世界观摘要（《$worldName》）：\n${worldSetting.take(600)}")
         }
         if (personas.isNotBlank()) {
-            appendLine("主要角色设定：\n${personas.take(2500)}")
+            appendLine("主要角色设定：\n${personas.take(1200)}")
         }
     }
 

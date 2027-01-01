@@ -477,11 +477,46 @@ fun ProfileScreen(
                             }
                         }
                     }
-                    Text("背景模糊度 ${appearance.bgBlur.toInt()} dp")
+                    val setBubbleAlpha: (Float) -> Unit = { raw ->
+                        val next = appearance.copy(bubbleAlpha = raw.coerceIn(0.35f, 1f))
+                        config.saveAppearance(next)
+                        onAppearanceChanged(next)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "气泡透明度 ${(appearance.bubbleAlpha * 100).toInt()}%（有背景图时生效）",
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            enabled = appearance.bubbleAlpha > 0.355f,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                            onClick = { setBubbleAlpha(appearance.bubbleAlpha - 0.05f) }
+                        ) { Text("-5%") }
+                        OutlinedButton(
+                            enabled = appearance.bubbleAlpha < 0.995f,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                            onClick = { setBubbleAlpha(appearance.bubbleAlpha + 0.05f) }
+                        ) { Text("+5%") }
+                    }
+                    Slider(
+                        value = appearance.bubbleAlpha,
+                        onValueChange = { setBubbleAlpha(it) },
+                        valueRange = 0.35f..1f
+                    )
+                    Text("背景模糊度 ${appearance.bgBlur.toInt()} dp（推荐 0 dp 保持清晰）")
                     Slider(
                         value = appearance.bgBlur,
-                        onValueChange = { onAppearanceChanged(appearance.copy(bgBlur = it)) },
-                        onValueChangeFinished = { config.saveAppearance(appearance) },
+                        onValueChange = {
+                            val next = appearance.copy(bgBlur = it)
+                            config.saveAppearance(next)
+                            onAppearanceChanged(next)
+                        },
                         valueRange = 0f..24f
                     )
 

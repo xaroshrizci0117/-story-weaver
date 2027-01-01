@@ -56,6 +56,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -83,6 +84,7 @@ import com.storyweaver.app.network.stripJsonFence
 import com.storyweaver.app.world.ChapterTimelineState
 import com.storyweaver.app.world.LIVING_WORLD_PROTOCOL
 import com.storyweaver.app.world.buildChapterRewriteMessages
+import com.storyweaver.app.world.capChapterParagraphsForRewrite
 import com.storyweaver.app.world.chapterIndexOf
 import com.storyweaver.app.world.chapterKey
 import com.storyweaver.app.world.continuationMessage
@@ -267,7 +269,12 @@ fun StoryScreen(
                     if (t.player.isNotBlank()) {
                         msgs.put(JSONObject().put("role", "user").put("content", t.player))
                     }
-                    msgs.put(JSONObject().put("role", "assistant").put("content", t.reply))
+                    val replyForContext = if (t.parent == null && t.player.isBlank() && t.reply.length > 3500) {
+                        "（本章前文已省略，以下为本章末尾剧情）\n" + t.reply.takeLast(3500)
+                    } else {
+                        t.reply
+                    }
+                    msgs.put(JSONObject().put("role", "assistant").put("content", replyForContext))
                 }
                 val finalAction = withContext(Dispatchers.Default) {
                     continuationMessage(previous?.sourceChapter, parent?.reply.orEmpty(), playerAction, abruptArrival, isAutonomous)
@@ -352,7 +359,8 @@ fun StoryScreen(
                     )
                 )
                 if (trackDivergence) {
-                    val nextDivergence = stateRes.optString("divergence", "").trim()
+                    val rawDiv = if (stateRes.isNull("divergence")) "" else stateRes.optString("divergence", "").trim()
+                    val nextDivergence = if (rawDiv.equals("null", ignoreCase = true) || rawDiv == "无" || rawDiv == "暂无") "" else rawDiv
                     if (nextDivergence.isNotBlank() && nextDivergence != existingDivergence) {
                         store.recordDivergence(world.id, currentChapterKey!!, currentChapterIdx, nextDivergence)
                     }
@@ -541,7 +549,7 @@ fun StoryScreen(
                         val ep = storyEndpoint
                             ?: error("该章节受过往介入影响需要改写，请先在「我」中配置主线模型")
                         val originalParagraphs = withContext(Dispatchers.IO) { readChapterParagraphs(chapter.file) }
-                        val chunks = withContext(Dispatchers.Default) { splitChapterForRewrite(originalParagraphs) }
+                        val chunks = withContext(Dispatchers.Default) { splitChapterForRewrite(capChapterParagraphsForRewrite(originalParagraphs)) }
                         val currentCast = store.characters(world.id).first()
                         val styleHint = when (reading.narrativeStyle) {
                             "light" -> "使用轻快有画面感的日系轻小说文风。"
@@ -664,28 +672,67 @@ fun StoryScreen(
     val backgrounds by produceState(BackgroundIndex(), world.id) {
         value = withContext(Dispatchers.IO) { loadBackgroundIndex(context, world.id) }
     }
-    val boundScene = backgrounds.chapters[sourceChapter]
     var lastScene by remember(world.id) { mutableStateOf<Pair<String, String>?>(null) }
+    var activePlotScene by remember(world.id, sourceChapter) { mutableStateOf<String?>(null) }
     val inheritedScene = lastScene?.takeIf { hit -> path.any { it.id == hit.first } }?.second
-    val bgPath = backgrounds.resolve(sourceChapter, inheritedScene, worldBg, appearance.autoStoryBackground)
+    val bgPath = backgrounds.resolveActive(
+        sourceChapter = sourceChapter,
+        matchedPlotScene = activePlotScene,
+        inheritedScene = inheritedScene,
+        manualPath = worldBg,
+        automatic = appearance.autoStoryBackground
+    )
+    val hasActiveBg = bgPath.isNotBlank() && appearance.bgAlpha > 0.01f
+    val activePalette = remember(palette, hasActiveBg, appearance.bubbleAlpha) {
+        if (!hasActiveBg) palette
+        else palette.copy(
+            bubbleBg = palette.bubbleBg.copy(alpha = appearance.bubbleAlpha.coerceIn(0.35f, 1f)),
+            userBubbleBg = palette.userBubbleBg.copy(alpha = (appearance.bubbleAlpha + 0.08f).coerceAtMost(0.95f)),
+            navSurface = palette.navSurface.copy(alpha = (appearance.bubbleAlpha - 0.04f).coerceIn(0.55f, 0.92f))
+        )
+    }
 
-    LaunchedEffect(world.id, head?.turnId, groups, backgrounds, boundScene, appearance.autoStoryBackground) {
+    LaunchedEffect(world.id, head?.turnId, sourceChapter, groups, backgrounds, appearance.autoStoryBackground) {
         val node = head?.turnId ?: return@LaunchedEffect
-        if (!appearance.autoStoryBackground || boundScene != null || backgrounds.images.isEmpty()) return@LaunchedEffect
+        val hasAnySource = backgrounds.images.isNotEmpty() ||
+            backgrounds.chapterScenes.isNotEmpty() ||
+            backgrounds.chapterCues.isNotEmpty()
+        if (!appearance.autoStoryBackground || !hasAnySource) return@LaunchedEffect
         // Resolve stable item keys, so an old layout pass cannot supply another branch's text.
         val paragraphsByTurn = groups.associate { it.first.id to it.second }
+        val rootTurnId = groups.firstOrNull()?.first?.id
         snapshotFlow {
             val items = listState.layoutInfo.visibleItemsInfo
-            val lines = items.takeLast(3).mapNotNull { info ->
+            val parsed = items.mapNotNull { info ->
                 val key = info.key as? String ?: return@mapNotNull null
-                val index = key.substringAfterLast(':').toIntOrNull() ?: return@mapNotNull null
-                paragraphsByTurn[key.substringBeforeLast(':')]?.getOrNull(index)
+                val sep = key.lastIndexOf(':')
+                if (sep <= 0) return@mapNotNull null
+                val turnId = key.substring(0, sep)
+                val index = key.substring(sep + 1).toIntOrNull() ?: return@mapNotNull null
+                val para = paragraphsByTurn[turnId]?.getOrNull(index) ?: return@mapNotNull null
+                Triple(turnId, index, para)
             }
-            lines to if (items.lastOrNull()?.key == "stream-preview") preview else ""
-        }.collectLatest { (lines, stream) ->
+            val contextLines = buildList {
+                parsed.firstOrNull()?.let { (firstTurn, firstIdx, _) ->
+                    val turnParas = paragraphsByTurn[firstTurn]
+                    if (turnParas != null && firstIdx > 0) {
+                        val start = (firstIdx - 6).coerceAtLeast(0)
+                        for (i in start until firstIdx) add(turnParas[i])
+                    }
+                }
+                parsed.forEach { add(it.third) }
+            }
+            val currentParaIdx = parsed.lastOrNull { it.first == rootTurnId }?.second
+                ?: parsed.lastOrNull()?.second
+                ?: 0
+            val stream = if (items.lastOrNull()?.key == "stream-preview") preview else ""
+            Triple(contextLines, currentParaIdx, stream)
+        }.collectLatest { (lines, currentParaIdx, stream) ->
             val hit = withContext(Dispatchers.Default) {
-                backgrounds.match((lines + replyParagraphs(stream)).takeLast(3))
+                val combined = (lines + replyParagraphs(stream)).takeLast(12)
+                backgrounds.match(combined, sourceChapter = sourceChapter, currentParagraphIndex = currentParaIdx)
             }
+            activePlotScene = hit
             if (hit != null) lastScene = node to hit
         }
     }
@@ -696,7 +743,7 @@ fun StoryScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             // Top bar (clean Suzu Lives style)
             Surface(
-                color = palette.navSurface,
+                color = activePalette.navSurface,
                 shadowElevation = 1.dp,
                 modifier = Modifier.fillMaxWidth().statusBarsPadding()
             ) {
@@ -891,7 +938,7 @@ fun StoryScreen(
                             Card(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(20.dp),
-                                colors = CardDefaults.cardColors(containerColor = palette.bubbleBg)
+                                colors = CardDefaults.cardColors(containerColor = activePalette.bubbleBg)
                             ) {
                                 Column(
                                     modifier = Modifier.padding(20.dp),
@@ -913,12 +960,12 @@ fun StoryScreen(
                             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 // Player message bubble
                                 if (index == 0 && t.player.isNotBlank()) {
-                                    PlayerMessage(player, t.player, palette, onPlayerProfile, Modifier.padding(end = 16.dp))
+                                    PlayerMessage(player, t.player, activePalette, onPlayerProfile, Modifier.padding(end = 16.dp))
                                 }
 
                                 StoryParagraph(
                                     text = paragraphs[index], cast = cast, worldId = world.id,
-                                    config = config, reading = reading, palette = palette,
+                                    config = config, reading = reading, palette = activePalette, hasGlassBg = hasActiveBg,
                                     marked = readingPosition == (t.id to index),
                                     onProfile = { if (!busy) profile = it },
                                     onSelect = { if (!busy) selection = ParagraphSelection(t, index, paragraphs[index]) }
@@ -992,7 +1039,7 @@ fun StoryScreen(
                     // Pending player action shown immediately upon sending
                     if (pendingPlayerAction.isNotBlank()) {
                         item(key = "pending-player") {
-                            PlayerMessage(player, pendingPlayerAction, palette, onPlayerProfile, Modifier.padding(end = 16.dp))
+                            PlayerMessage(player, pendingPlayerAction, activePalette, onPlayerProfile, Modifier.padding(end = 16.dp))
                         }
                     }
 
@@ -1001,13 +1048,15 @@ fun StoryScreen(
                         item(key = "stream-preview") {
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
-                                color = palette.bubbleBg,
-                                shadowElevation = 1.dp,
+                                color = activePalette.bubbleBg,
+                                shadowElevation = if (hasActiveBg) 0.dp else 1.dp,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
+                                val displayedPreview = if (preview.length > 2000) "…
+" + preview.takeLast(2000) else preview
                                 Text(
                                     text = formatMixedDialogue(
-                                        preview,
+                                        displayedPreview,
                                         palette.dialogueColor,
                                         palette.actionColor,
                                         reading.showInnerThought
@@ -1041,7 +1090,7 @@ fun StoryScreen(
 
             // Fixed Bottom Input Bar
             Surface(
-                color = palette.navSurface,
+                color = activePalette.navSurface,
                 shadowElevation = 4.dp,
                 modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
             ) {
@@ -1492,15 +1541,19 @@ fun StoryScreen(
 @Composable
 private fun StoryParagraph(
     text: String, cast: List<Character>, worldId: String, config: AppConfig,
-    reading: ReadingSettings, palette: WeaverPalette, marked: Boolean,
+    reading: ReadingSettings, palette: WeaverPalette, hasGlassBg: Boolean, marked: Boolean,
     onProfile: (Character) -> Unit, onSelect: () -> Unit
 ) {
     val speaker = remember(text, cast, worldId) { matchSpeaker(text, cast, worldId) }
     val shape = RoundedCornerShape(18.dp)
-    val highlight = if (marked) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
+    val borderMod = when {
+        marked -> Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape)
+        hasGlassBg -> Modifier.border(0.6.dp, Color.White.copy(alpha = 0.28f), shape)
+        else -> Modifier
+    }
     val bubble: @Composable (String, Modifier) -> Unit = { body, modifier ->
-        Surface(shape = shape, color = palette.bubbleBg, shadowElevation = 0.6.dp,
-            modifier = modifier.then(highlight).clickable(onClick = onSelect)) {
+        Surface(shape = shape, color = palette.bubbleBg, shadowElevation = if (hasGlassBg) 0.dp else 0.6.dp,
+            modifier = modifier.then(borderMod).clickable(onClick = onSelect)) {
             Text(formatMixedDialogue(body, palette.dialogueColor,
                 if (speaker == null) palette.narrationColor else palette.actionColor, reading.showInnerThought),
                 style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))

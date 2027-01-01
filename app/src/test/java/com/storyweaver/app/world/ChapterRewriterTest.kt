@@ -89,4 +89,13 @@ class ChapterRewriterTest {
         assertTrue(LIVING_WORLD_PROTOCOL.contains("不抢戏、不模板"))
         assertTrue(LIVING_WORLD_PROTOCOL.contains("拒绝无菌真空室"))
     }
+
+    @Test fun capChapterParagraphsBoundsLongChapters() {
+        val longChapter = (1..30).map { idx -> "第${idx}段：" + "文".repeat(1000) }
+        val capped = capChapterParagraphsForRewrite(longChapter, maxTotalChars = 9000)
+        assertTrue(capped.size < longChapter.size)
+        assertEquals(longChapter.first(), capped.first())
+        assertEquals(longChapter.last(), capped.last())
+        assertTrue(capped.sumOf { it.length } <= 10500)
+    }
 }

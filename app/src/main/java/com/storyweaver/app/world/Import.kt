@@ -63,7 +63,24 @@ suspend fun importSuzuPackage(
             return f
         }
 
-        val manifestFile = resolveSafe("manifest.json")
+        var manifestFile = resolveSafe("manifest.json")
+        if (!manifestFile.isFile) {
+            val topDirs = dir.listFiles()?.filter { it.isDirectory && it.name != "__MACOSX" }.orEmpty()
+            val nested = topDirs.singleOrNull()?.let { File(it, "manifest.json") }
+            if (nested != null && nested.isFile) {
+                val wrapper = topDirs.single()
+                val tempWrapper = File(dir, "__unwrap_${UUID.randomUUID()}")
+                val sourceDir = if (wrapper.renameTo(tempWrapper)) tempWrapper else wrapper
+                sourceDir.listFiles()?.forEach { child ->
+                    val target = File(dir, child.name)
+                    if (!child.renameTo(target)) {
+                        child.copyRecursively(target, overwrite = true)
+                    }
+                }
+                sourceDir.deleteRecursively()
+                manifestFile = resolveSafe("manifest.json")
+            }
+        }
         require(manifestFile.isFile) { "世界包缺少 manifest.json" }
         val m = JSONObject(manifestFile.readText())
         require(m.optString("format") == "suzu-world-package" && m.optInt("version") == 3) {
