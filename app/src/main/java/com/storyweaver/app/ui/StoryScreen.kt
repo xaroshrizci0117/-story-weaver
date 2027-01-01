@@ -1052,8 +1052,7 @@ fun StoryScreen(
                                 shadowElevation = if (hasActiveBg) 0.dp else 1.dp,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                val displayedPreview = if (preview.length > 2000) "…
-" + preview.takeLast(2000) else preview
+                                val displayedPreview = if (preview.length > 2000) "…\n" + preview.takeLast(2000) else preview
                                 Text(
                                     text = formatMixedDialogue(
                                         displayedPreview,
