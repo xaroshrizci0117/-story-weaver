@@ -524,7 +524,6 @@ fun StoryScreen(
         if (busy) return
         val expectedHead = head?.turnId
         val key = chapterKey(chapter)
-        val idx = chapters.indexOfFirst { it.volume == chapter.volume && it.title == chapter.title }
         busy = true
         status = ""
         rewriteNotice = ""
@@ -536,85 +535,12 @@ fun StoryScreen(
                 val disconnected = isDisconnectedChapterJump(
                     previous?.sourceChapter, chapter.volume, chapter.title, chapters
                 )
-                val upstream = if (idx >= 0) store.upstreamDivergences(world.id, idx) else emptyList()
-                val reply = if (upstream.isEmpty()) {
-                    withContext(Dispatchers.IO) { readChapterParagraphs(chapter.file).joinToString("\n") }
-                } else {
-                    val latestRev = upstream.maxOf { it.revision }
-                    val cached = store.rewrittenChapter(world.id, key)
-                        ?.takeIf { it.basedOnRevision >= latestRev }
-                    if (cached != null) {
-                        cached.content
-                    } else {
-                        val ep = storyEndpoint
-                            ?: error("该章节受过往介入影响需要改写，请先在「我」中配置主线模型")
-                        val originalParagraphs = withContext(Dispatchers.IO) { readChapterParagraphs(chapter.file) }
-                        val chunks = withContext(Dispatchers.Default) { splitChapterForRewrite(capChapterParagraphsForRewrite(originalParagraphs)) }
-                        val currentCast = store.characters(world.id).first()
-                        val styleHint = when (reading.narrativeStyle) {
-                            "light" -> "使用轻快有画面感的日系轻小说文风。"
-                            "formal" -> "使用克制凝练的正式小说叙事文风。"
-                            else -> "自动贴合原著的叙事语气与节奏。"
-                        }
-                        var finalTitle = chapter.title
-                        val combinedBody = StringBuilder()
-                        var prevTail = ""
-                        chunks.forEachIndexed { chunkIdx, chunkParagraphs ->
-                            coroutineContext.ensureActive()
-                            rewriteNotice = if (chunks.size > 1) {
-                                "正在根据世界线变动改写《${chapter.title}》（${chunkIdx + 1}/${chunks.size}）…"
-                            } else {
-                                "正在根据世界线变动改写《${chapter.title}》…"
-                            }
-                            if (chunkIdx > 0 && preview.isNotEmpty()) preview += "\n"
-                            val rewriteMsgs = buildChapterRewriteMessages(
-                                worldName = world.name,
-                                worldSetting = world.setting,
-                                cast = currentCast,
-                                chapter = chapter,
-                                originalChunkText = chunkParagraphs.joinToString("\n"),
-                                upstreamDivergences = upstream,
-                                styleHint = styleHint,
-                                chunkIndex = chunkIdx,
-                                totalChunks = chunks.size,
-                                previousRewrittenTail = prevTail,
-                                livingWorldProtocol = reading.livingWorldProtocol
-                            )
-                            val res = WeaverApi(ep.provider).stream(ep.model, rewriteMsgs, temperature = 0.7) { delta ->
-                                preview += delta
-                            }
-                            recordUsage(store, ep, TaskType.STORY, res.usage, true)
-                            coroutineContext.ensureActive()
-                            val chunkBody = if (chunkIdx == 0) {
-                                val (parsedTitle, parsedBody) = parseRewrittenChapterOutput(res.content, chapter.title)
-                                finalTitle = parsedTitle
-                                parsedBody
-                            } else {
-                                val (_, parsedBody) = parseRewrittenChapterOutput(res.content, chapter.title)
-                                parsedBody
-                            }
-                            if (combinedBody.isNotEmpty()) combinedBody.append("\n")
-                            combinedBody.append(chunkBody)
-                            prevTail = replyParagraphs(chunkBody).takeLast(3).joinToString("\n")
-                        }
-                        val rewrittenText = combinedBody.toString()
-                        store.upsertRewrittenChapter(
-                            RewrittenChapter(
-                                worldId = world.id,
-                                chapterKey = key,
-                                chapterIndex = idx,
-                                rewrittenTitle = finalTitle,
-                                content = rewrittenText,
-                                basedOnRevision = latestRev,
-                                updatedAt = System.currentTimeMillis()
-                            )
-                        )
-                        rewrittenText
-                    }
+                // Opening an original chapter is always a local, independent timeline.
+                // World-wide rewrite caches cannot safely identify the selected branch.
+                val reply = withContext(Dispatchers.IO) {
+                    readChapterParagraphs(chapter.file).joinToString("\n")
                 }
-                val worldJson = if (upstream.isEmpty()) "{}" else {
-                    JSONObject().put("worldlineChanges", formatDivergenceContext(upstream)).toString()
-                }
+                val worldJson = "{}"
                 val root = Turn(UUID.randomUUID().toString(), world.id, null, "", reply, System.currentTimeMillis())
                 store.jumpToSource(expectedHead, root, StateSnapshot(world.id, root.id,
                     previous?.playerJson ?: "{}", "{}", worldJson, key,
